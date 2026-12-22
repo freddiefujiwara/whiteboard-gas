@@ -86,12 +86,12 @@ function doPost(e) {
   if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
-  const key=p.getProperty('BOARD_WRITE_KEY');
-  if(!key||key.length<32||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
+  const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
+  if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
   const board=validate_(body.board);
   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   const cur=loadBoard_(p,id);
-  if(typeof body.rev!=='string'||body.rev!==cur.rev)return json_({ok:false,error:'conflict'});
+  if(body.rev!==undefined&&(typeof body.rev!=='string'||body.rev!==cur.rev))return json_({ok:false,error:'conflict'});
   const rev=String(Date.now());
   saveBoard_(p,rev,board);
   return json_({ok:true,rev});
