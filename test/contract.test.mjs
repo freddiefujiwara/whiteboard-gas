@@ -6,9 +6,10 @@ const src=readFileSync('Code.js','utf8');
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(){
  let reads=0,rev=1000,raw=JSON.stringify(fixture),enabled=true;
- const p={getProperty:k=>({SYNTHETIC_DEMO_ENABLED:String(enabled),BOARD_JSON_FILE_ID:'demo',BOARD_WRITE_KEY:'test-key'.repeat(5)})[k]};
+ const store={BOARD_WRITE_KEY:'test-key'.repeat(5)};const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?'demo':store[k],setProperties:o=>Object.assign(store,o)};
  const f={getName:()=> 'board.json',isTrashed:()=>false,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
- const c=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>true,hasLock:()=>true,releaseLock:()=>{}})}});
+ const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{cacheStore[k]=v;}};
+ const c=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},CacheService:{getScriptCache:()=>cacheMock},LockService:{getScriptLock:()=>({tryLock:()=>true,hasLock:()=>true,releaseLock:()=>{}})}});
  vm.runInContext(src,c);return {get:after=>c.doGet({parameter:{after}}),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),reads:()=>reads,off:()=>{enabled=false;}};
 }
 test('only dedicated synthetic data is returned; unchanged version skips Drive file body',()=>{
