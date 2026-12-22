@@ -45,3 +45,15 @@ npm test
 GASとDriveを模擬し、変更なし、書き込み許可・競合、外部画像の拒否を
 確認します。実際のGASへのデプロイは、現段階ではApps Scriptエディタから
 手動で行います。
+
+### Optional viewer timing log
+Set script properties `BOARD_TIMING_LOG_SHEET_ID` to an owner-only Sheet and
+`BOARD_TIMING_KEY` to a separate random string of at least 32 URL-safe characters.
+Never use the board write key. Reauthorize the deployment for the Sheets scope
+before testing. Open the viewer with `#measure=KEY` for an opt-in measurement
+session. Do not publish that link; the fragment is consumed by the viewer and
+the key kept only in that tab's memory. An already open viewer sends a sample
+only when a new board revision is drawn. Check the private `render_timing` tab
+for one row per revision. Times are UTC ISO strings; request, receive and draw
+timestamps come from the viewer device, so Drive-to-viewer differences can
+include clock skew. The log contains no board contents, browser identity or URL.

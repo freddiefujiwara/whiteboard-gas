@@ -41,7 +41,9 @@ function doPost(e) {
  let lock; try {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
-  const body=JSON.parse(raw), key=p.getProperty('BOARD_WRITE_KEY');
+  const body=JSON.parse(raw);
+  if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
+  const key=p.getProperty('BOARD_WRITE_KEY');
   if(!key||key.length<32||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
   const board=validate_(body.board);
   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
@@ -50,4 +52,32 @@ function doPost(e) {
   f.setContent(JSON.stringify(board));
   return json_({ok:true,rev:version_(f)});
  } catch (_) {return json_({ok:false,error:'invalid request'});}finally{if(lock?.hasLock())lock.releaseLock();}
+}
+
+const RENDER_TIMING_COLUMNS_=['revision','json_saved_at','request_started_at','received_at','rendered_at','save_to_receive_ms','receive_to_render_ms','request_to_receive_ms'];
+function renderTiming_(p,id,body,len) {
+ const key=p.getProperty('BOARD_TIMING_KEY');
+ if(!key||key.length<32||key===p.getProperty('BOARD_WRITE_KEY')||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
+ const sheetId=p.getProperty('BOARD_TIMING_LOG_SHEET_ID');
+ if(!sheetId)return json_({ok:false,error:'unconfigured'});
+ const now=Date.now(), {rev,requestedAtMs,receivedAtMs,renderedAtMs}=body;
+ if(len>1024||typeof rev!=='string'||!/^[0-9]{13}$/.test(rev)||[requestedAtMs,receivedAtMs,renderedAtMs].some(n=>!Number.isSafeInteger(n))||requestedAtMs>receivedAtMs||receivedAtMs>renderedAtMs||renderedAtMs-requestedAtMs>60000||Math.abs(renderedAtMs-now)>60000)return json_({ok:false,error:'invalid timing'});
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try {
+  const saved=storage_(id).getLastUpdated().getTime();
+  if(rev!==String(saved))return json_({ok:false,error:'conflict'});
+  if(receivedAtMs-saved < -30000||receivedAtMs-saved>120000)return json_({ok:false,error:'invalid timing'});
+  const file=SpreadsheetApp.openById(sheetId), sheet=file.getSheetByName('render_timing')||file.insertSheet('render_timing');
+  const last=sheet.getLastRow();
+  if(!last)sheet.appendRow(RENDER_TIMING_COLUMNS_);
+  else {
+   const header=sheet.getRange(1,1,1,RENDER_TIMING_COLUMNS_.length).getValues()[0];
+   if(RENDER_TIMING_COLUMNS_.some((name,i)=>header[i]!==name))return json_({ok:false,error:'log schema mismatch'});
+   if(last>1&&sheet.getRange(2,1,last-1,1).getValues().some(row=>String(row[0])===rev))return json_({ok:true,duplicate:true});
+  }
+  sheet.appendRow([rev,...[saved,requestedAtMs,receivedAtMs,renderedAtMs].map(n=>new Date(n).toISOString()),receivedAtMs-saved,renderedAtMs-receivedAtMs,receivedAtMs-requestedAtMs]);
+  SpreadsheetApp.flush();
+  return json_({ok:true,logged:true});
+ } finally {lock.releaseLock();}
 }
