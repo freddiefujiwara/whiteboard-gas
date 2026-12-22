@@ -77,7 +77,7 @@ function doPost(e) {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
-  if(body?.action==='auth')return auth_(p,id,body);
+  if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY');
   if(!key||key.length<32||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
