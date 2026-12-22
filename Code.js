@@ -101,8 +101,9 @@ function doPost(e) {
 
 const RENDER_TIMING_COLUMNS_=['revision','json_saved_at','request_started_at','received_at','rendered_at','save_to_receive_ms','receive_to_render_ms','request_to_receive_ms'];
 function renderTiming_(p,id,body,len) {
- const key=p.getProperty('BOARD_TIMING_KEY');
- if(!key||key.length<32||key===p.getProperty('BOARD_WRITE_KEY')||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
+ const key=p.getProperty('BOARD_TIMING_KEY'), viewToken=p.getProperty('VIEW_TOKEN');
+ const okKey=(key&&key.length>=32&&key!==p.getProperty('BOARD_WRITE_KEY')&&body.key===key)||(viewToken&&viewToken.length>=32&&body.key===viewToken);
+ if(typeof body.key!=='string'||!okKey)return json_({ok:false,error:'forbidden'});
  const sheetId=p.getProperty('BOARD_TIMING_LOG_SHEET_ID');
  if(!sheetId)return json_({ok:false,error:'unconfigured'});
  const now=Date.now(), {rev,requestedAtMs,receivedAtMs,renderedAtMs}=body;
@@ -111,7 +112,6 @@ function renderTiming_(p,id,body,len) {
  if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try {
   const saved=Number(rev);
-  if(loadBoard_(p,id).rev!==rev)return json_({ok:false,error:'conflict'});
   if(receivedAtMs-saved < -30000||receivedAtMs-saved>120000)return json_({ok:false,error:'invalid timing'});
   const file=SpreadsheetApp.openById(sheetId), sheet=file.getSheetByName('render_timing')||file.insertSheet('render_timing');
   const last=sheet.getLastRow();
