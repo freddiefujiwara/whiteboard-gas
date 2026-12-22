@@ -50,9 +50,24 @@ function loadBoard_(p,id){
  return cur;
 }
 function cache_(){try{return CacheService.getScriptCache();}catch(_){return null;}}
+
+// Google login gate: verify an ID token, then hand out the realtime
+// endpoint and view token. Nothing private is in the public frontend.
+function auth_(p,id,body){
+ const clientId=p.getProperty('GOOGLE_CLIENT_ID'), owner=p.getProperty('OWNER_EMAIL');
+ const endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
+ if(!clientId||!owner||!endpoint||!viewToken||typeof body.credential!=='string')return json_({ok:false,error:'forbidden'});
+ const res=UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token='+encodeURIComponent(body.credential),{muteHttpExceptions:true});
+ if(res.getResponseCode()!==200)return json_({ok:false,error:'forbidden'});
+ const info=JSON.parse(res.getContentText());
+ if(info.aud!==clientId||info.email!==owner||info.email_verified!=='true')return json_({ok:false,error:'forbidden'});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id});
+}
 function doGet(e) {
  try {
-  const {p,id}=config_(), cur=loadBoard_(p,id);
+  const {p,id}=config_();
+  if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});
+  const cur=loadBoard_(p,id);
   if(e?.parameter?.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
   return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
@@ -62,6 +77,7 @@ function doPost(e) {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
+  if(body?.action==='auth')return auth_(p,id,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY');
   if(!key||key.length<32||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
