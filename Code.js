@@ -25,15 +25,22 @@ function validate_(s) {
   return {id,type,x,y,w,h,color,text,...(type==='image'?{src}:{})};
  })};
 }
+function cache_(){try{return CacheService.getScriptCache();}catch(_){return null;}}
 function doGet(e) {
  try {
-  const {id}=config_(), f=storage_(id), v=version_(f);
+  const {id}=config_();
+  const cache=cache_(), hit=cache?.get('board:'+id);
+  if(hit){const c=JSON.parse(hit);
+   if(e?.parameter?.after===c.rev)return json_({ok:true,rev:c.rev,unchanged:true});
+   return json_({ok:true,rev:c.rev,board:c.board,serverTime:Date.now()});}
+  const f=storage_(id), v=version_(f);
   if(e?.parameter?.after===v)return json_({ok:true,rev:v,unchanged:true});
   const raw=f.getBlob().getDataAsString('UTF-8');
   if(raw.length>200000)throw Error('board too large');
   const board=validate_(JSON.parse(raw));
   // If Drive changed during this read, leave the revision to the next poll.
   if(version_(f)!==v)return json_({ok:true,retry:true});
+  cache?.put('board:'+id,JSON.stringify({rev:v,board}),60);
   return json_({ok:true,rev:v,board,serverTime:Date.now()});
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
 }
@@ -50,7 +57,8 @@ function doPost(e) {
   const f=storage_(id);
   if(typeof body.rev!=='string'||body.rev!==version_(f))return json_({ok:false,error:'conflict'});
   f.setContent(JSON.stringify(board));
-  return json_({ok:true,rev:version_(f)});
+  const rev=version_(f);cache_()?.put('board:'+id,JSON.stringify({rev,board}),60);
+  return json_({ok:true,rev});
  } catch (_) {return json_({ok:false,error:'invalid request'});}finally{if(lock?.hasLock())lock.releaseLock();}
 }
 
