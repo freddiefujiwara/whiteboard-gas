@@ -118,3 +118,5 @@ function renderTiming_(p,id,body,len) {
   return json_({ok:true,logged:true});
  } finally {lock.releaseLock();}
 }
+
+function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=invalid',{muteHttpExceptions:true});}
