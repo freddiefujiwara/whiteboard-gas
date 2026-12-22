@@ -63,6 +63,12 @@ function auth_(p,id,body){
  if(info.aud!==clientId||!owners.includes(info.email)||info.email_verified!=='true')return json_({ok:false,error:'forbidden'});
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
+
+function magic_(p,id,body){
+ const token=p.getProperty('MAGIC_TOKEN'), endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
+ if(!token||token.length<32||typeof body.token!=='string'||body.token!==token||!endpoint||!viewToken)return json_({ok:false,error:'forbidden'});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id});
+}
 function doGet(e) {
  try {
   const {p,id}=config_();
@@ -77,6 +83,7 @@ function doPost(e) {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
+  if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY');
