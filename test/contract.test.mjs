@@ -39,6 +39,22 @@ test('rejects externally loaded assets even for authorized writers',()=>{
 test('anonymous get is blocked when login required',()=>{
  const s=create({REQUIRE_LOGIN:'true'});assert.equal(s.get().error,'login required');
 });
+test('private fallback only accepts the configured viewer token and cannot write',()=>{
+ const token='viewer-token'.repeat(4),s=create({REQUIRE_LOGIN:'true',VIEW_TOKEN:token});
+ for(const invalid of [undefined,'wrong',s.store.BOARD_WRITE_KEY,s.store.MAGIC_TOKEN]){
+  assert.equal(s.post({action:'read_view',token:invalid}).error,'forbidden');
+ }
+ assert.equal(s.reads(),0);
+ assert.equal(s.get().error,'login required');
+ assert.equal(s.post({key:token,board:fixture}).error,'forbidden');
+ const first=s.post({action:'read_view',token});
+ assert.equal(first.board.objects.length,5);
+ assert.deepEqual(s.post({action:'read_view',token,after:first.rev}),{ok:true,rev:first.rev,unchanged:true});
+ for(const missing of ['', 'too-short']){
+  const invalid=create({VIEW_TOKEN:missing});
+  assert.equal(invalid.post({action:'read_view',token:missing}).error,'forbidden');
+ }
+});
 test('magic token returns endpoint and wrong token is forbidden',()=>{
  const s=create();
  assert.equal(s.post({action:'magic',token:'wrong'}).error,'forbidden');
