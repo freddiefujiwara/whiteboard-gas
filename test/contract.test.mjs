@@ -4,13 +4,19 @@ import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 const src=readFileSync('Code.js','utf8');
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
-function create(){
- let reads=0,rev=1000,raw=JSON.stringify(fixture),enabled=true;
- const store={BOARD_WRITE_KEY:'test-key'.repeat(5)};const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?'demo':store[k],setProperties:o=>Object.assign(store,o)};
- const f={getName:()=> 'board.json',isTrashed:()=>false,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
- const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{cacheStore[k]=v;}};
- const c=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},CacheService:{getScriptCache:()=>cacheMock},LockService:{getScriptLock:()=>({tryLock:()=>true,hasLock:()=>true,releaseLock:()=>{}})}});
- vm.runInContext(src,c);return {get:after=>c.doGet({parameter:{after}}),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),reads:()=>reads,off:()=>{enabled=false;}};
+function create(extra={},opts={}){
+ let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true;
+ const store={BOARD_WRITE_KEY:'test-key'.repeat(5),MAGIC_TOKEN:'magic-token'.repeat(4),REALTIME_ENDPOINT:'https://example.invalid/wb/',VIEW_TOKEN:'view-token',...extra};
+ const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],setProperties:o=>Object.assign(store,o)};
+ const f={getName:()=>opts.name??'board.json',isTrashed:()=>!!opts.trashed,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
+ const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
+ const fetchCalls=[];
+ const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
+ const context={ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
+ const c=vm.createContext(context);
+ new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
+ return {context:c,store,fetchCalls,get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
 }
 test('only dedicated synthetic data is returned; unchanged version skips Drive file body',()=>{
  const s=create(),first=s.get();assert.equal(first.board.objects.length,5);assert.match(first.board.objects.at(-1).src,/^data:image\/png/);assert.equal(s.reads(),1);
@@ -28,4 +34,142 @@ test('rejects externally loaded assets even for authorized writers',()=>{
  const s=create(),key='test-key'.repeat(5);
  const bad={...fixture,objects:fixture.objects.map(x=>x.type==='image'?{...x,src:'https://example.invalid/pixel.png'}:x)};
  assert.equal(s.post({key,rev:'1000',board:bad}).ok,false);
+});
+
+test('anonymous get is blocked when login required',()=>{
+ const s=create({REQUIRE_LOGIN:'true'});assert.equal(s.get().error,'login required');
+});
+test('magic token returns endpoint and wrong token is forbidden',()=>{
+ const s=create();
+ assert.equal(s.post({action:'magic',token:'wrong'}).error,'forbidden');
+ const ok=s.post({action:'magic',token:'magic-token'.repeat(4)});
+ assert.equal(ok.ok,true);assert.equal(ok.viewToken,'view-token');
+});
+test('read action requires magic token',()=>{
+ const s=create();
+ assert.equal(s.post({action:'read',token:'wrong'}).error,'forbidden');
+ const ok=s.post({action:'read',token:'magic-token'.repeat(4)});
+ assert.equal(ok.ok,true);assert.equal(ok.board.objects.length,5);
+});
+test('write fallback accepts magic token without revision',()=>{
+ const s=create();
+ const saved=s.post({key:'magic-token'.repeat(4),board:fixture});
+ assert.equal(saved.ok,true);
+ assert.equal(s.post({key:'wrong',board:fixture}).error,'forbidden');
+});
+test('saved board is loaded from chunked script properties without Drive',()=>{
+ const s=create(),key='test-key'.repeat(5);
+ const saved=s.post({key,board:fixture});assert.equal(saved.ok,true);
+ const readsBefore=s.reads();
+ s.clearCache();
+ const loaded=s.get();
+ assert.equal(loaded.ok,true);assert.equal(loaded.rev,saved.rev);
+ assert.equal(loaded.board.objects.length,5);assert.equal(s.reads(),readsBefore);
+});
+test('missing chunk is treated as empty when loading from properties',()=>{
+ const raw=JSON.stringify({schema:1,demo:true,objects:[]});
+ const s=create({board_meta:JSON.stringify({rev:'4242',chunks:2}),board_chunk_0:raw});
+ const loaded=s.get();
+ assert.equal(loaded.ok,true);assert.equal(loaded.rev,'4242');assert.equal(s.reads(),0);
+});
+const authInfo={aud:'client-id',email:'owner@example.invalid',email_verified:'true'};
+function authCreate(info=authInfo,code=200,extra={}){
+ return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'other@example.invalid, owner@example.invalid',...extra},
+  {fetch:()=>({getResponseCode:()=>code,getContentText:()=>JSON.stringify(info)})});
+}
+test('auth returns endpoint for an allowed verified account',()=>{
+ const s=authCreate();
+ const ok=s.post({action:'auth',credential:'dummy credential'});
+ assert.equal(ok.ok,true);assert.equal(ok.endpoint,'https://example.invalid/wb/');
+ assert.equal(ok.viewToken,'view-token');assert.equal(ok.boardFileId,'demo');
+ assert.match(s.fetchCalls[0][0],/id_token=dummy%20credential$/);
+});
+test('auth falls back to a single owner email property',()=>{
+ const s=authCreate(authInfo,200,{OWNER_EMAILS:'',OWNER_EMAIL:'owner@example.invalid'});
+ assert.equal(s.post({action:'auth',credential:'x'}).ok,true);
+});
+test('auth rejects unconfigured, non-200, and mismatched tokens',()=>{
+ assert.equal(create().post({action:'auth',credential:'x'}).error,'forbidden');
+ assert.equal(authCreate(authInfo,200,{REALTIME_ENDPOINT:''}).post({action:'auth',credential:'x'}).error,'forbidden');
+ assert.equal(authCreate().post({action:'auth'}).error,'forbidden');
+ assert.equal(authCreate(authInfo,401).post({action:'auth',credential:'x'}).error,'forbidden');
+ for(const info of [{...authInfo,aud:'other'},{...authInfo,email:'stranger@example.invalid'},{...authInfo,email_verified:'false'}])
+  assert.equal(authCreate(info).post({action:'auth',credential:'x'}).error,'forbidden');
+});
+test('auth fetch failures surface as an error response',()=>{
+ const boom=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},
+  {fetch:()=>{throw Error('fetch down');}});
+ assert.equal(boom.post({action:'auth',credential:'x'}).error,'fetch down');
+ const plain=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},
+  {fetch:()=>{throw 'plain failure';}});
+ assert.equal(plain.post({action:'auth',credential:'x'}).error,'plain failure');
+});
+test('authorize exercises the external request scope',()=>{
+ const s=create();
+ s.context.authorize();
+ assert.equal(s.fetchCalls.length,1);
+ assert.match(s.fetchCalls[0][0],/^https:\/\/oauth2\.googleapis\.com\/tokeninfo\?id_token=/);
+});
+test('unconfigured and non-board storage are rejected',()=>{
+ assert.equal(create({},{id:''}).get().ok,false);
+ assert.equal(create({},{trashed:true}).get().ok,false);
+ assert.equal(create({},{name:'other.json'}).get().ok,false);
+ assert.equal(create({},{raw:'x'.repeat(200001)}).get().ok,false);
+ assert.equal(create().getRaw(undefined).ok,true);
+});
+test('invalid boards and objects are rejected',()=>{
+ const key='test-key'.repeat(5),s=create();
+ const obj={id:'a',type:'rect',x:0,y:0,w:10,h:10};
+ for(const board of [null,{schema:2,demo:true,objects:[]},{schema:1,demo:true,objects:'x'},
+  {schema:1,demo:true,objects:Array(51).fill(obj)},
+  {schema:1,demo:true,objects:[null]},
+  {schema:1,demo:true,objects:[{...obj,id:'bad id!'}]},
+  {schema:1,demo:true,objects:[obj,obj]},
+  {schema:1,demo:true,objects:[{...obj,type:'circle'}]},
+  {schema:1,demo:true,objects:[{...obj,x:'0'}]},
+  {schema:1,demo:true,objects:[{...obj,x:1801}]},
+  {schema:1,demo:true,objects:[{...obj,w:0}]},
+  {schema:1,demo:true,objects:[{...obj,color:'red'}]},
+  {schema:1,demo:true,objects:[{...obj,text:'x'.repeat(201)}]},
+  {schema:1,demo:true,objects:[{...obj,type:'image',src:'data:image/gif;base64,AAAA'}]},
+  {schema:1,demo:true,objects:[{...obj,type:'image'}]},
+ ])
+  assert.equal(s.post({key,board}).ok,false,JSON.stringify(board)?.slice(0,60));
+ const minimal=s.post({key,board:{schema:1,demo:true,objects:[obj]}});
+ assert.equal(minimal.ok,true);
+});
+test('malformed posts and busy lock are rejected',()=>{
+ const s=create(),key='test-key'.repeat(5);
+ assert.equal(s.postRaw(undefined).error,'invalid request');
+ assert.equal(s.postRaw({postData:{contents:''}}).error,'invalid request');
+ assert.equal(s.postRaw({postData:{contents:'x'.repeat(220001)}}).error,'invalid request');
+ assert.equal(s.postRaw({postData:{contents:'not json'}}).error,'invalid request');
+ assert.equal(s.post({key:123,board:fixture}).error,'forbidden');
+ assert.equal(create({BOARD_WRITE_KEY:'short',MAGIC_TOKEN:'short'}).post({key:'short',board:fixture}).error,'forbidden');
+ assert.equal(create({},{busy:true}).post({key,board:fixture}).error,'busy');
+ assert.equal(s.post({key,rev:123,board:fixture}).error,'conflict');
+});
+test('magic and read reject short or missing configuration',()=>{
+ assert.equal(create({MAGIC_TOKEN:'short'}).post({action:'magic',token:'short'}).error,'forbidden');
+ assert.equal(create({REALTIME_ENDPOINT:''}).post({action:'magic',token:'magic-token'.repeat(4)}).error,'forbidden');
+ assert.equal(create({MAGIC_TOKEN:''}).post({action:'read',token:''}).error,'forbidden');
+ assert.equal(create().post({action:'magic'}).error,'forbidden');
+});
+test('board works when cache is unavailable or throws',()=>{
+ for(const opts of [{noCache:true},{cacheThrows:true}]){
+  const s=create({},opts),key='test-key'.repeat(5);
+  assert.equal(s.get().ok,true);
+  assert.equal(s.post({key,board:fixture}).ok,true);
+  assert.equal(s.get().ok,true);
+ }
+});
+
+test('cache write failures do not break load or save',()=>{
+ const key='test-key'.repeat(5);
+ const s=create({},{cachePutThrows:true});
+ assert.equal(s.get().ok,true);
+ assert.equal(s.post({key,board:fixture}).ok,true);
+ const raw=JSON.stringify({schema:1,demo:true,objects:[]});
+ const m=create({board_meta:JSON.stringify({rev:'4242',chunks:1}),board_chunk_0:raw},{cachePutThrows:true});
+ assert.equal(m.get().rev,'4242');
 });

@@ -1,1 +1,13 @@
-{"name":"whiteboard-gas","version":"0.1.0","type":"module","private":true,"scripts":{"test":"node --test"}}
+{
+  "name": "whiteboard-gas",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "coverage": "c8 --all --include=Code.js --check-coverage --lines 100 --branches 100 --functions 100 --statements 100 --reporter=text node --test"
+  },
+  "devDependencies": {
+    "c8": "^12.0.0"
+  }
+}
