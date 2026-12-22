@@ -54,13 +54,13 @@ function cache_(){try{return CacheService.getScriptCache();}catch(_){return null
 // Google login gate: verify an ID token, then hand out the realtime
 // endpoint and view token. Nothing private is in the public frontend.
 function auth_(p,id,body){
- const clientId=p.getProperty('GOOGLE_CLIENT_ID'), owner=p.getProperty('OWNER_EMAIL');
+ const clientId=p.getProperty('GOOGLE_CLIENT_ID'), owners=(p.getProperty('OWNER_EMAILS')||p.getProperty('OWNER_EMAIL')||'').split(',').map(x=>x.trim()).filter(Boolean);
  const endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
- if(!clientId||!owner||!endpoint||!viewToken||typeof body.credential!=='string')return json_({ok:false,error:'forbidden'});
+ if(!clientId||!owners.length||!endpoint||!viewToken||typeof body.credential!=='string')return json_({ok:false,error:'forbidden'});
  const res=UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token='+encodeURIComponent(body.credential),{muteHttpExceptions:true});
  if(res.getResponseCode()!==200)return json_({ok:false,error:'forbidden'});
  const info=JSON.parse(res.getContentText());
- if(info.aud!==clientId||info.email!==owner||info.email_verified!=='true')return json_({ok:false,error:'forbidden'});
+ if(info.aud!==clientId||!owners.includes(info.email)||info.email_verified!=='true')return json_({ok:false,error:'forbidden'});
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 function doGet(e) {
