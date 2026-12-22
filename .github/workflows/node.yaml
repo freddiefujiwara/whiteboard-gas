@@ -23,6 +23,8 @@ jobs:
         run: npm install
       - name: Run tests
         run: npm test
+      - name: Run coverage (Code.js 100%)
+        run: npm run coverage
 
   deploy-prod:
     needs: test
