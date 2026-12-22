@@ -15,12 +15,13 @@ function create({properties={},busy=false,header=[]}={}){
   appendRow:row=>rows.push(Array.from(row)),
   getRange:(first,_column,count,width)=>({getValues:()=>rows.slice(first-1,first-1+count).map(row=>row.slice(0,width))}),
  };
+ const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{cacheStore[k]=v;}};
  const context=vm.createContext({
   ContentService:{MimeType:{JSON:'json'},createTextOutput:x=>({setMimeType:()=>JSON.parse(x)})},
-  PropertiesService:{getScriptProperties:()=>({getProperty:name=>props[name]})},
-  DriveApp:{getFileById:id=>{assert.equal(id,'board');return {isTrashed:()=>false,getName:()=>'board.json',getLastUpdated:()=>new Date(saved)};}},
+  PropertiesService:{getScriptProperties:()=>({getProperty:name=>props[name],setProperties:o=>Object.assign(props,o)})},
+  DriveApp:{getFileById:id=>{assert.equal(id,'board');return {isTrashed:()=>false,getName:()=>'board.json',getLastUpdated:()=>new Date(saved),getBlob:()=>({getDataAsString:()=>'{"schema":1,"demo":true,"objects":[]}'})};}},
   SpreadsheetApp:{openById:id=>{assert.equal(id,'log');opened++;return {getSheetByName:name=>{assert.equal(name,'render_timing');return sheet;}};},flush:()=>{flushed++;}},
-  LockService:{getScriptLock:()=>({tryLock:()=>!busy,releaseLock:()=>{released++;}})},
+  CacheService:{getScriptCache:()=>cacheMock},LockService:{getScriptLock:()=>({tryLock:()=>!busy,releaseLock:()=>{released++;}})},
  });
  vm.runInContext(source,context);
  const payload={action:'render_timing',key,rev:String(saved),requestedAtMs:saved+107,receivedAtMs:saved+3941,renderedAtMs:saved+4029};

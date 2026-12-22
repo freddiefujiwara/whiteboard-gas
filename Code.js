@@ -25,16 +25,36 @@ function validate_(s) {
   return {id,type,x,y,w,h,color,text,...(type==='image'?{src}:{})};
  })};
 }
+
+// Direct storage: POST saves to cache + chunked script properties, no Drive
+// write on the hot path. Drive board.json is only the initial seed/fallback.
+function saveBoard_(p,rev,board){
+ const raw=JSON.stringify(board),props={board_meta:JSON.stringify({rev,chunks:Math.ceil(raw.length/8000)})};
+ for(let i=0;i*8000<raw.length;i++)props['board_chunk_'+i]=raw.slice(i*8000,(i+1)*8000);
+ p.setProperties(props);
+ try{cache_()?.put('board:current',JSON.stringify({rev,board}),21600);}catch(_){}
+}
+function loadBoard_(p,id){
+ const hit=cache_()?.get('board:current');
+ if(hit)return JSON.parse(hit);
+ const meta=p.getProperty('board_meta');
+ if(meta){const m=JSON.parse(meta);let raw='';
+  for(let i=0;i<m.chunks;i++)raw+=p.getProperty('board_chunk_'+i)??'';
+  const cur={rev:m.rev,board:validate_(JSON.parse(raw))};
+  try{cache_()?.put('board:current',JSON.stringify(cur),21600);}catch(_){}
+  return cur;}
+ const f=storage_(id),rev=version_(f),raw=f.getBlob().getDataAsString('UTF-8');
+ if(raw.length>200000)throw Error('board too large');
+ const cur={rev,board:validate_(JSON.parse(raw))};
+ try{cache_()?.put('board:current',JSON.stringify(cur),21600);}catch(_){}
+ return cur;
+}
+function cache_(){try{return CacheService.getScriptCache();}catch(_){return null;}}
 function doGet(e) {
  try {
-  const {id}=config_(), f=storage_(id), v=version_(f);
-  if(e?.parameter?.after===v)return json_({ok:true,rev:v,unchanged:true});
-  const raw=f.getBlob().getDataAsString('UTF-8');
-  if(raw.length>200000)throw Error('board too large');
-  const board=validate_(JSON.parse(raw));
-  // If Drive changed during this read, leave the revision to the next poll.
-  if(version_(f)!==v)return json_({ok:true,retry:true});
-  return json_({ok:true,rev:v,board,serverTime:Date.now()});
+  const {p,id}=config_(), cur=loadBoard_(p,id);
+  if(e?.parameter?.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
+  return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
 }
 function doPost(e) {
@@ -47,10 +67,11 @@ function doPost(e) {
   if(!key||key.length<32||typeof body.key!=='string'||body.key!==key)return json_({ok:false,error:'forbidden'});
   const board=validate_(body.board);
   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
-  const f=storage_(id);
-  if(typeof body.rev!=='string'||body.rev!==version_(f))return json_({ok:false,error:'conflict'});
-  f.setContent(JSON.stringify(board));
-  return json_({ok:true,rev:version_(f)});
+  const cur=loadBoard_(p,id);
+  if(typeof body.rev!=='string'||body.rev!==cur.rev)return json_({ok:false,error:'conflict'});
+  const rev=String(Date.now());
+  saveBoard_(p,rev,board);
+  return json_({ok:true,rev});
  } catch (_) {return json_({ok:false,error:'invalid request'});}finally{if(lock?.hasLock())lock.releaseLock();}
 }
 
@@ -65,8 +86,8 @@ function renderTiming_(p,id,body,len) {
  const lock=LockService.getScriptLock();
  if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try {
-  const saved=storage_(id).getLastUpdated().getTime();
-  if(rev!==String(saved))return json_({ok:false,error:'conflict'});
+  const saved=Number(rev);
+  if(loadBoard_(p,id).rev!==rev)return json_({ok:false,error:'conflict'});
   if(receivedAtMs-saved < -30000||receivedAtMs-saved>120000)return json_({ok:false,error:'invalid timing'});
   const file=SpreadsheetApp.openById(sheetId), sheet=file.getSheetByName('render_timing')||file.insertSheet('render_timing');
   const last=sheet.getLastRow();
