@@ -93,6 +93,15 @@ function doPost(e) {
    if(body.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
    return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
   }
+  if(body?.action==='write_view'){
+   const viewToken=p.getProperty('VIEW_TOKEN');
+   if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});
+   const board=validate_(body.board);
+   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+   const rev=String(Date.now());
+   saveBoard_(p,rev,board);
+   return json_({ok:true,rev});
+  }
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
   if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
