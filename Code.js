@@ -15,8 +15,10 @@ function storage_(id) {
 function version_(f) {return String(f.getLastUpdated().getTime());}
 function validate_(s) {
  if(!s||s.demo!==true||s.schema!==1||!Array.isArray(s.objects)||s.objects.length>50)throw Error('invalid board');
+ const orientation=s.orientation;
+ if(orientation!==undefined&&orientation!=='landscape'&&orientation!=='portrait')throw Error('invalid orientation');
  const seen=new Set();
- return {schema:1,demo:true,objects:s.objects.map(o=>{
+ return {schema:1,demo:true,...(orientation===undefined?{}:{orientation}),objects:s.objects.map(o=>{
   if(!o||typeof o.id!=='string'||!/^[\w-]{1,40}$/.test(o.id)||seen.has(o.id)||!['rect','text','line','image'].includes(o.type))throw Error('invalid object');
   seen.add(o.id);
   const {id,type,x,y,w,h,color='#214267',text='',src}=o;

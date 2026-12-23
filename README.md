@@ -57,3 +57,7 @@ only when a new board revision is drawn. Check the private `render_timing` tab
 for one row per revision. Times are UTC ISO strings; request, receive and draw
 timestamps come from the viewer device, so Drive-to-viewer differences can
 include clock skew. The log contains no board contents, browser identity or URL.
+
+## 資料の向き
+
+ボードJSONの `orientation` は任意です。`landscape`（1200×675）または `portrait`（675×1200）を指定できます。未指定は従来の横長として扱い、保存・読み戻し・履歴の再投稿では指定された向きを保持します。認証・リビジョン制御は変更しません。
