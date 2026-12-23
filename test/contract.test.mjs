@@ -203,3 +203,29 @@ test('write_view reposts a board for the configured viewer token only',()=>{
  for(const missing of ['','too-short'])
   assert.equal(create({VIEW_TOKEN:missing}).post({action:'write_view',token:missing,board:fixture}).error,'forbidden');
 });
+
+test('orientation survives both authenticated write paths, cache and property readback',()=>{
+ const token='viewer-token'.repeat(4),s=create({VIEW_TOKEN:token}),key='test-key'.repeat(5);
+ const read=()=>s.post({action:'read_view',token}).board;
+ const portrait={schema:1,demo:true,orientation:'portrait',objects:[
+  {id:'portrait',type:'text',x:30,y:1030,w:600,h:40,color:'#111111',text:'portrait'}
+ ]};
+ const landscape={...fixture,orientation:'landscape'};
+ for(const [body,orientation] of [
+  [{key,board:portrait},'portrait'],
+  [{action:'write_view',token,board:landscape},'landscape'],
+  [{action:'write_view',token,board:portrait},'portrait'],
+  [{key,board:fixture},undefined]
+ ]){
+  assert.equal(s.post(body).ok,true);
+  assert.equal(read().orientation,orientation);
+  s.clearCache();
+  assert.equal(read().orientation,orientation);
+  if(orientation==='portrait')assert.equal(read().objects[0].y,1030);
+ }
+ for(const orientation of ['invalid',null,42]){
+  assert.equal(s.post({key,board:{...fixture,orientation}}).ok,false);
+  assert.equal(s.post({action:'write_view',token,board:{...fixture,orientation}}).ok,false);
+ }
+ assert.equal(read().orientation,undefined);
+});
