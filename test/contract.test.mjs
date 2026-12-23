@@ -189,3 +189,17 @@ test('cache write failures do not break load or save',()=>{
  const m=create({board_meta:JSON.stringify({rev:'4242',chunks:1}),board_chunk_0:raw},{cachePutThrows:true});
  assert.equal(m.get().rev,'4242');
 });
+
+test('write_view reposts a board for the configured viewer token only',()=>{
+ const token='viewer-token'.repeat(3),s=create({REQUIRE_LOGIN:'true',VIEW_TOKEN:token});
+ for(const invalid of [undefined,'wrong',s.store.BOARD_WRITE_KEY,s.store.MAGIC_TOKEN])
+  assert.equal(s.post({action:'write_view',token:invalid,board:fixture}).error,'forbidden');
+ assert.equal(s.post({action:'write_view',token,board:{...fixture,demo:false}}).ok,false);
+ const saved=s.post({action:'write_view',token,board:fixture});
+ assert.equal(saved.ok,true);assert.match(saved.rev,/^[0-9]+$/);
+ const loaded=s.post({action:'read_view',token});
+ assert.equal(loaded.rev,saved.rev);assert.equal(loaded.board.objects.length,5);
+ assert.equal(create({VIEW_TOKEN:token},{busy:true}).post({action:'write_view',token,board:fixture}).error,'busy');
+ for(const missing of ['','too-short'])
+  assert.equal(create({VIEW_TOKEN:missing}).post({action:'write_view',token:missing,board:fixture}).error,'forbidden');
+});
