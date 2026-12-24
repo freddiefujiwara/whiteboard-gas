@@ -85,55 +85,115 @@ function effectiveOwnerEmail_(){
  if(!email)email=DriveApp.getRootFolder()?.getOwner()?.getEmail();
  return typeof email==='string'&&email?email.trim().toLowerCase():null;
 }
-function adminGoogleExpiry_(p,credential){
+function verifiedGoogleAccount_(p,credential){
  const aud=p.getProperty('GOOGLE_CLIENT_ID');
- if(!aud||typeof credential!=='string'||credential.length>12000)return 0;
+ if(!aud||typeof credential!=='string'||credential.length>12000)return null;
  const parts=credential.split('.');
- if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)))return 0;
+ if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)))return null;
  let header,claims;
- try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return 0;}
- if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
- if(claims.email_verified!==true||typeof claims.email!=='string')return 0;
+ try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return null;}
+ if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return null;
+ if(claims.email_verified!==true||typeof claims.email!=='string')return null;
  const email=claims.email.toLowerCase();
- // Google is authoritative for Gmail or a Google Workspace account, not an
- // arbitrary external address previously verified in a Google account.
- if(!email.endsWith('@gmail.com')&&!(typeof claims.hd==='string'&&claims.hd))return 0;
  const key=googleKeys_().find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
- if(!key)return 0;
- try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])&&email===effectiveOwnerEmail_()?claims.exp:0;}catch(_){return 0;}
+ if(!key)return null;
+ try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])?{email,exp:claims.exp,authoritative:email.endsWith('@gmail.com')||Boolean(typeof claims.hd==='string'&&claims.hd)}:null;}catch(_){return null;}
+}
+function isEffectiveOwner_(account){
+ // Google is authoritative for Gmail and Workspace accounts, not a
+ // third-party address it previously verified.
+ try{return Boolean(account?.authoritative&&account.email===effectiveOwnerEmail_());}catch(_){return false;}
+}
+// One normal login session; owner permission is server-side. Only hashes
+// are written to this deployment's private, automatically managed store.
+const SESSION_PROPERTY_='whiteboard_login_sessions_v1';
+const SESSION_TTL_=30*24*60*60*1000;
+const SESSION_LIMIT_=24;
+function sessionHash_(token){
+ return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,token).map(byte=>(byte&255).toString(16).padStart(2,'0')).join('');
+}
+function liveSessions_(p,now){
+ return JSON.parse(p.getProperty(SESSION_PROPERTY_)||'[]').filter(row=>row.expiresAt>now);
+}
+function issueLoginSession_(p,canManage){
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return {ok:false,error:'busy'};
+ try{
+  const now=Date.now(),expiresAt=now+SESSION_TTL_;
+  const sessionToken=(Utilities.getUuid()+Utilities.getUuid()).replace(/-/g,'');
+  const records=liveSessions_(p,now);
+  if(records.length>=SESSION_LIMIT_)return {ok:false,error:'too many sessions'};
+  records.push({hash:sessionHash_(sessionToken),expiresAt,canManage});
+  p.setProperties({[SESSION_PROPERTY_]:JSON.stringify(records)});
+  return {sessionToken,expiresAt,canManage};
+ }finally{lock.releaseLock();}
+}
+function loginSessionHash_(token){
+ return typeof token==='string'&&/^[a-f0-9]{64}$/.test(token)?sessionHash_(token):null;
+}
+function logout_(p,token){
+ const hash=loginSessionHash_(token);
+ if(!hash)return json_({ok:false,error:'invalid request'});
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try{
+  const records=liveSessions_(p,Date.now()).filter(row=>row.hash!==hash);
+  if(records.length)p.setProperties({[SESSION_PROPERTY_]:JSON.stringify(records)});
+  else p.deleteProperty(SESSION_PROPERTY_);
+  return json_({ok:true});
+ }finally{lock.releaseLock();}
 }
 function auth_(p,id,body){
  const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
- if(!endpoint||!viewToken||!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
- return json_({ok:true,endpoint,viewToken,boardFileId:id});
+ if(!endpoint||!viewToken)return json_({ok:false,error:'forbidden'});
+ // Keep pre-update Pages builds working during the GAS-first rollout.
+ if(body.sessionVersion!==1){
+  if(!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
+  return json_({ok:true,endpoint,viewToken,boardFileId:id});
+ }
+ const account=verifiedGoogleAccount_(p,body.credential);
+ const canManage=isEffectiveOwner_(account);
+ const allowed=(p.getProperty('OWNER_EMAILS')||p.getProperty('OWNER_EMAIL')||'').split(',').map(x=>x.trim().toLowerCase());
+ if(!canManage&&(!account||!allowed.includes(account.email)))return json_({ok:false,error:'forbidden'});
+ const session=issueLoginSession_(p,canManage);
+ return session.sessionToken?json_({ok:true,endpoint,viewToken,boardFileId:id,...session}):json_(session);
 }
 
-// Only a current Google ID token for the configured deployment owner can
-// administer links. Legacy Whiteboard admin, view and magic tokens cannot.
 function magicAdmin_(p,body){
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try{return authenticatedMagicAdmin_(p,body);}finally{lock.releaseLock();}
+}
+function authenticatedMagicAdmin_(p,body){
  let expiresAt;
- try{expiresAt=adminGoogleExpiry_(p,body.credential);}catch(_){return json_({ok:false,error:'google auth unavailable'});}
+ if(Object.prototype.hasOwnProperty.call(body,'sessionToken')){
+  const hash=loginSessionHash_(body.sessionToken);
+  if(!hash)return json_({ok:false,error:'forbidden'});
+  expiresAt=liveSessions_(p,Date.now()).find(row=>row.hash===hash&&row.canManage===true)?.expiresAt;
+ }else{
+  // Temporary backwards compatibility for the old Pages deployment: a
+  // currently valid Google proof still works, never a legacy admin token.
+  let account;
+  try{account=verifiedGoogleAccount_(p,body.credential);if(isEffectiveOwner_(account))expiresAt=account.exp;}
+  catch(_){return json_({ok:false,error:'google auth unavailable'});}
+ }
  if(!expiresAt)return json_({ok:false,error:'forbidden'});
  const current=()=>p.getProperty('MAGIC_TOKEN')||'';
  const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null,expiresAt});};
  if(body.action==='magic_admin_status')return state();
- const lock=LockService.getScriptLock();
- if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
- try{
-  const old=current(),active=old.length>=32;
-  if(body.expectedToken!==(active?old:null))return json_({ok:false,error:'conflict'});
-  if(body.action==='magic_admin_revoke'){
-   if(active)p.deleteProperty('MAGIC_TOKEN');
-   return state();
-  }
-  if(body.action==='magic_admin_issue'&&active)return json_({ok:false,error:'conflict'});
-  if(body.action==='magic_admin_rotate'&&!active)return json_({ok:false,error:'conflict'});
-  // 32 random bytes, generated using Web Crypto by the authenticated admin UI.
-  const token=body.newToken;
-  if(typeof token!=='string'||!/^[a-f0-9]{64}$/.test(token)||token===old)return json_({ok:false,error:'invalid token'});
-  p.setProperties({MAGIC_TOKEN:token});
+ const old=current(),active=old.length>=32;
+ if(body.expectedToken!==(active?old:null))return json_({ok:false,error:'conflict'});
+ if(body.action==='magic_admin_revoke'){
+  if(active)p.deleteProperty('MAGIC_TOKEN');
   return state();
- }finally{lock.releaseLock();}
+ }
+ if(body.action==='magic_admin_issue'&&active)return json_({ok:false,error:'conflict'});
+ if(body.action==='magic_admin_rotate'&&!active)return json_({ok:false,error:'conflict'});
+ // 32 random bytes, generated using Web Crypto by the authenticated admin UI.
+ const token=body.newToken;
+ if(typeof token!=='string'||!/^[a-f0-9]{64}$/.test(token)||token===old)return json_({ok:false,error:'invalid token'});
+ p.setProperties({MAGIC_TOKEN:token});
+ return state();
 }
 
 function magic_(p,id,body){
@@ -156,6 +216,7 @@ function doPost(e) {
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
   if(body?.action==='magic')return magic_(p,id,body);
+  if(body?.action==='logout_session')return logout_(p,body.sessionToken);
   if(['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke'].includes(body?.action))return magicAdmin_(p,body);
   if(body?.action==='read'){const m=p.getProperty('MAGIC_TOKEN');if(!m||body.token!==m)return json_({ok:false,error:'forbidden'});const cur=loadBoard_(p,id);return json_({ok:true,rev:cur.rev,board:cur.board});}
   if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}

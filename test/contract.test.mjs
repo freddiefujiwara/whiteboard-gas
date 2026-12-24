@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {generateKeyPairSync,sign} from 'node:crypto';
+import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto';
 const src=readFileSync('Code.js','utf8');
 const jwtLibrary=readFileSync('JwtLibrary.js','utf8');
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
@@ -15,19 +15,20 @@ function credential(claims={},headers={}){
 }
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(extra={},opts={}){
- let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true;
+ let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true,now=null;
  const store={BOARD_WRITE_KEY:'test-key'.repeat(5),MAGIC_TOKEN:'magic-token'.repeat(4),REALTIME_ENDPOINT:'https://example.invalid/wb/',VIEW_TOKEN:'view-token',...extra};
  const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],setProperties:o=>Object.assign(store,o),deleteProperty:k=>{delete store[k];}};
  const f={getName:()=>opts.name??'board.json',isTrashed:()=>!!opts.trashed,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
+ context.Date=class extends Date{static now(){return now??Date.now();}};
  const c=vm.createContext(context);
  new vm.Script(jwtLibrary,{filename:'JwtLibrary.js'}).runInContext(c);
  new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
- return {context:c,store,fetchCalls,get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
+ return {context:c,store,fetchCalls,setNow:value=>{now=value;},get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
 }
 test('only dedicated synthetic data is returned; unchanged version skips Drive file body',()=>{
  const s=create(),first=s.get();assert.equal(first.board.objects.length,5);assert.match(first.board.objects.at(-1).src,/^data:image\/png/);assert.equal(s.reads(),1);
@@ -301,6 +302,10 @@ test('admin verification requires valid Google identity claims, deployer email a
  const falseVerifier=authCreate();
  falseVerifier.context.WhiteboardJwt={...falseVerifier.context.WhiteboardJwt,verify:()=>false};
  assert.equal(falseVerifier.post({action,credential:jwt}).error,'forbidden');
+ falseVerifier.context.WhiteboardJwt.verify=()=>{throw Error('verification error');};
+ assert.equal(falseVerifier.post({action,credential:jwt}).error,'forbidden');
+ falseVerifier.context.WhiteboardJwt.decode=part=>part===jwt.split('.')[0]?JSON.stringify({alg:'RS256',kid:'fixture-key'}):'null';
+ assert.equal(falseVerifier.post({action,credential:jwt}).error,'forbidden');
  const unavailable=create({GOOGLE_CLIENT_ID:'client-id'},{jwks:()=>({getResponseCode:()=>503})});
  assert.equal(unavailable.post({action,credential:jwt}).error,'google auth unavailable');
  const uncached=create({GOOGLE_CLIENT_ID:'client-id'},{noCache:true});
@@ -319,4 +324,49 @@ test('owner resolution needs no settings, uses only the execution identity and f
   assert.equal(check(s,credential(claims)).error,'forbidden');
  const workspace=create(setup,{sessionEmail:()=> 'Owner@example.invalid'});
  assert.equal(check(workspace,credential({email:'OWNER@example.invalid',hd:'example.invalid'})).ok,true);
+});
+
+const login=p=>({action:'auth',sessionVersion:1,credential:p});
+const keyStatus=sessionToken=>({action:'magic_admin_status',sessionToken});
+const signOut=sessionToken=>({action:'logout_session',sessionToken});
+const stateKey='whiteboard_login_sessions_v1';
+test('one Google login starts a fixed 30-day owner session; only its hash is persisted',()=>{
+ const s=authCreate(),before=Date.now(),jwt=credential();
+ const out=s.post(login(jwt));
+ assert.equal(out.ok,true);assert.equal(out.canManage,true);assert.match(out.sessionToken,/^[a-f0-9]{64}$/);
+ assert.ok(out.expiresAt>=before+30*86400000&&out.expiresAt<=Date.now()+30*86400000);
+ const state=JSON.parse(s.store[stateKey]);
+ assert.deepEqual(state,[{hash:createHash('sha256').update(out.sessionToken).digest('hex'),expiresAt:out.expiresAt,canManage:true}]);
+ assert.ok(!s.store[stateKey].includes(out.sessionToken)&&!s.store[stateKey].includes(jwt));
+ const requests=s.fetchCalls.length;
+ s.setNow(before+86400000);
+ const status=s.post(keyStatus(out.sessionToken));assert.equal(status.ok,true);assert.equal(status.expiresAt,out.expiresAt);
+ assert.equal(s.fetchCalls.length,requests);
+ s.setNow(out.expiresAt);
+ assert.equal(s.post(keyStatus(out.sessionToken)).error,'forbidden');
+});
+test('viewer, guest, wrong endpoint store, and legacy view tokens never grant owner permission',()=>{
+ const s=authCreate();
+ const viewer=s.post(login(credential({email:'owner@example.invalid'})));assert.equal(viewer.ok,true);assert.equal(viewer.canManage,false);
+ const guest=s.post({action:'magic',token:s.store.MAGIC_TOKEN});assert.equal(guest.sessionToken,undefined);
+ assert.equal(s.post(keyStatus(viewer.sessionToken)).error,'forbidden');
+ assert.equal(s.post(keyStatus(guest.viewToken)).error,'forbidden');
+ assert.equal(s.post({...login(credential({email:'unknown@gmail.com'})),canManage:true}).error,'forbidden');
+ assert.equal(s.post({...login('not-a-google-proof'),canManage:true}).error,'forbidden');
+ const owner=s.post(login(credential()));assert.equal(authCreate().post(keyStatus(owner.sessionToken)).error,'forbidden');
+});
+test('revocation is idempotent, owner operations honor the session, and store capacity prunes expired logins',()=>{
+ const s=authCreate();
+ const first=s.post(login(credential())),second=s.post(login(credential()));
+ const before=s.store.MAGIC_TOKEN,next='a'.repeat(64);
+ assert.equal(s.post({action:'magic_admin_rotate',sessionToken:first.sessionToken,expectedToken:before,newToken:next}).token,next);
+ assert.equal(s.post(signOut('bad')).error,'invalid request');assert.equal(s.post(signOut(first.sessionToken)).ok,true);assert.equal(s.post(signOut(first.sessionToken)).ok,true);
+ assert.equal(s.post(keyStatus(first.sessionToken)).error,'forbidden');assert.equal(s.post(keyStatus(second.sessionToken)).ok,true);
+ assert.equal(s.post(signOut(second.sessionToken)).ok,true);assert.equal(s.store[stateKey],undefined);
+ s.store[stateKey]=JSON.stringify(Array.from({length:24},()=>({hash:'x',expiresAt:Date.now()+60000,canManage:true})));
+ assert.equal(s.post(login(credential())).error,'too many sessions');
+ s.store[stateKey]=JSON.stringify([{hash:'x',expiresAt:1,canManage:true}]);
+ assert.equal(s.post(login(credential())).ok,true);assert.equal(JSON.parse(s.store[stateKey]).length,1);
+ const busy=create({GOOGLE_CLIENT_ID:'client-id'},{busy:true});
+ assert.equal(busy.post(login(credential())).error,'busy');assert.equal(busy.post(signOut('a'.repeat(64))).error,'busy');
 });
