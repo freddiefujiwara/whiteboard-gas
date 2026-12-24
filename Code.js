@@ -104,6 +104,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
+  if(['history_list','history_get','history_put'].includes(body?.action))return history_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
   if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
@@ -146,3 +147,72 @@ function renderTiming_(p,id,body,len) {
 }
 
 function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=invalid',{muteHttpExceptions:true});}
+
+
+// History is independent of the live board. Only authenticated viewers can
+// exchange snapshots. A small property holds the index, never the diagrams.
+// Files live in an app-created private folder; no Drive IDs leave this API.
+const HISTORY_LIMIT_=20;
+const HISTORY_INDEX_KEY_='whiteboard_history_index';
+const HISTORY_FOLDER_KEY_='whiteboard_history_folder';
+function historyId_(board){
+ const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(board),Utilities.Charset.UTF_8);
+ return digest.map(b=>(b&255).toString(16).padStart(2,'0')).join('');
+}
+function historySort_(entries){return entries.sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id));}
+function historyIndex_(p){return JSON.parse(p.getProperty(HISTORY_INDEX_KEY_)||'[]');}
+function historyMeta_(e){return {id:e.id,rev:e.rev};}
+function historyPrivate_(resource){
+ if(resource.isTrashed()||resource.getSharingAccess()!==DriveApp.Access.PRIVATE)return false;
+ const owner=resource.getOwner().getEmail();
+ return ![...resource.getViewers(),...resource.getEditors()].some(user=>user.getEmail()!==owner);
+}
+function historyFolder_(p){
+ const existing=p.getProperty(HISTORY_FOLDER_KEY_);
+ if(existing){
+  const folder=DriveApp.getFolderById(existing);
+  if(!historyPrivate_(folder))throw Error('history folder not private');
+  return folder;
+ }
+ const folder=DriveApp.createFolder('whiteboard-private-history');
+ p.setProperties({[HISTORY_FOLDER_KEY_]:folder.getId()});
+ return folder;
+}
+function history_(p,body){
+ const token=p.getProperty('VIEW_TOKEN');
+ if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
+ if(body.action==='history_list')return json_({ok:true,entries:historyIndex_(p).map(historyMeta_)});
+ if(body.action==='history_get'){
+  if(typeof body.id!=='string'||!/^[0-9a-f]{64}$/.test(body.id))return json_({ok:false,error:'invalid id'});
+  const entry=historyIndex_(p).find(e=>e.id===body.id);
+  if(!entry)return json_({ok:false,error:'not found'});
+  const file=DriveApp.getFileById(entry.fileId);
+  if(!historyPrivate_(file))return json_({ok:false,error:'not found'});
+  const board=validate_(JSON.parse(file.getBlob().getDataAsString('UTF-8')));
+  if(historyId_(board)!==entry.id)return json_({ok:false,error:'invalid snapshot'});
+  return json_({ok:true,entry:{...historyMeta_(entry),board}});
+ }
+ if(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0)return json_({ok:false,error:'invalid revision'});
+ const board=validate_(body.board),id=historyId_(board);
+ const entry={id,rev:body.rev};
+ const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try{
+  const index=historyIndex_(p),found=index.find(e=>e.id===id);
+  if(found){
+   // A restored version can have a later live revision. Keep the original
+   // observed history position instead of moving it to the front of the list.
+   if(Number(entry.rev)<Number(found.rev)){found.rev=entry.rev;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
+   return json_({ok:true,retained:true,entry:historyMeta_(found)});
+  }
+  const sorted=historySort_([...index,entry]);
+  if(sorted.indexOf(entry)>=HISTORY_LIMIT_)return json_({ok:true,retained:false,entry});
+  const file=historyFolder_(p).createFile(id+'.json',JSON.stringify(board),'application/json');
+  entry.fileId=file.getId();
+  const kept=sorted.slice(0,HISTORY_LIMIT_),removed=sorted.slice(HISTORY_LIMIT_);
+  p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(kept)});
+  // Prune only files created and tracked by this history index. Updating the
+  // index comes first so a failed trash cannot leave a broken published link.
+  for(const old of removed){try{DriveApp.getFileById(old.fileId).setTrashed(true);}catch(_){}}
+  return json_({ok:true,retained:true,entry:historyMeta_(entry)});
+ }finally{lock.releaseLock();}
+}

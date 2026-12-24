@@ -61,3 +61,12 @@ include clock skew. The log contains no board contents, browser identity or URL.
 ## 資料の向き
 
 ボードJSONの `orientation` は任意です。`landscape`（1200×675）または `portrait`（675×1200）を指定できます。未指定は従来の横長として扱い、保存・読み戻し・履歴の再投稿では指定された向きを保持します。認証・リビジョン制御は変更しません。
+
+
+## Shared history (authenticated, separate from live board)
+
+The `history_list`, `history_get`, and `history_put` POST actions require the existing 32+ character `VIEW_TOKEN`; no public GET exposes a history item. The API creates its own private Drive folder on the first accepted snapshot, with one JSON file per content ID (SHA-256 of the validated Board JSON). It checks private owner-only sharing before read/write. Never share that folder. The 20 newest distinct snapshots are indexed by revision; a duplicate does not move the original version to the front. Older indexed files are moved to Trash, not permanently deleted. URLs use the content ID, not the Drive file ID or a credential. This history API never changes the live board, SSE, or `board_meta`. Existing current-board endpoints remain temporarily for backwards compatibility; retire the old sync only after the new viewer and realtime server are deployed.
+
+- `history_list`: `{action, token}` → `{ok, entries:[{id,rev}]}`
+- `history_get`: `{action, token, id}` → `{ok, entry:{id,rev,board}}`
+- `history_put`: `{action, token, rev, board}` → `{ok, retained, entry:{id,rev}}`
