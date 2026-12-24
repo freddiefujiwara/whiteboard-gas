@@ -239,7 +239,7 @@ test('only verified Google owners can administer magic links',()=>{
   assert.equal(authCreate({...authInfo,email:'intruder@example.invalid'}).post({action,credential:'valid-but-not-owner'}).error,'forbidden');
  }
  assert.equal(s.store.MAGIC_TOKEN,before);
- assert.deepEqual(s.post({action:'magic_admin_status',credential:'owner'}),{ok:true,active:true,token:before});
+ const status=s.post({action:'magic_admin_status',credential:'owner'});assert.equal(status.ok,true);assert.equal(status.active,true);assert.equal(status.token,before);assert.match(status.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);assert.equal(s.post({action:'magic_admin_status',adminToken:status.adminToken}).ok,true);
 });
 test('owner can issue, rotate and revoke without changing other tokens or current board',()=>{
  const s=authCreate(),cred={credential:'owner'},prev=s.store.MAGIC_TOKEN,newToken='a'.repeat(64),nextToken='b'.repeat(64);
@@ -254,7 +254,7 @@ test('owner can issue, rotate and revoke without changing other tokens or curren
  assert.equal(s.post({key:prev,board:fixture}).error,'forbidden');
  assert.equal(s.post({action:'magic',token:newToken}).ok,true);
  assert.equal(s.post({...cred,action:'magic_admin_revoke',expectedToken:prev}).error,'conflict');
- assert.deepEqual(s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken}),{ok:true,active:false,token:null});
+ const revoked=s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken});assert.equal(revoked.ok,true);assert.equal(revoked.active,false);assert.equal(revoked.token,null);assert.match(revoked.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);
  assert.equal(s.post({action:'magic',token:newToken}).error,'forbidden');
  assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:null,newToken:nextToken}).error,'conflict');
  assert.equal(s.post({...cred,action:'magic_admin_issue',expectedToken:null,newToken:nextToken}).token,nextToken);

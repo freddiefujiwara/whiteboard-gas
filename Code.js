@@ -86,6 +86,8 @@ function auth_(p,id,body){
  return json_({ok:true,endpoint,viewToken,boardFileId:id,admin:true,adminToken:issueAdminToken_(p)});
 }
 
+// Every authorized admin response re-issues the admin token, so the shared
+// session rolls forward instead of expiring 30 days after the Google login.
 // Administration is deliberately NOT authorized by MAGIC_TOKEN or VIEW_TOKEN.
 // It requires the admin token issued at Google login (or a fresh verified
 // owner Google ID token). Revocation
@@ -93,7 +95,7 @@ function auth_(p,id,body){
 function magicAdmin_(p,body){
  if(!validAdminToken_(p,body.adminToken)&&!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
  const current=()=>p.getProperty('MAGIC_TOKEN')||'';
- const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null});};
+ const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null,adminToken:issueAdminToken_(p)});};
  if(body.action==='magic_admin_status')return state();
  const lock=LockService.getScriptLock();
  if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
