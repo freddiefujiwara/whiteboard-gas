@@ -142,6 +142,19 @@ function magic_(p,id,body){
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 function doGet(e) {
+ // Temporary staging-only runtime check. These are availability booleans;
+ // no account fields, credentials, or board data are returned.
+ if(e?.parameter?.diagnostic==='owner-resolution-check'){
+  const safely=f=>{try{return !!f();}catch(_){return false;}};
+  const expected=PropertiesService.getScriptProperties().getProperty('OWNER_EMAIL')?.trim().toLowerCase();
+  return json_({
+   session:safely(()=>Session.getEffectiveUser().getEmail()),
+   drive:safely(()=>DriveApp.getRootFolder()?.getOwner()?.getEmail()),
+   resolved:safely(effectiveOwnerEmail_),
+   expectedMatch:safely(()=>expected&&effectiveOwnerEmail_()===expected),
+   googleKeys:safely(()=>Array.isArray(googleKeys_())&&googleKeys_().some(k=>k.kty==='RSA'&&k.alg==='RS256'&&k.use==='sig')),
+  });
+ }
  try {
   const {p,id}=config_();
   if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});

@@ -320,3 +320,12 @@ test('owner resolution needs no settings, uses only the execution identity and f
  const workspace=create(setup,{sessionEmail:()=> 'Owner@example.invalid'});
  assert.equal(check(workspace,credential({email:'OWNER@example.invalid',hd:'example.invalid'})).ok,true);
 });
+
+test('temporary staging owner diagnostic exposes only app readiness booleans',()=>{
+ const s=create({OWNER_EMAIL:adminEmail});
+ const got=s.getRaw({parameter:{diagnostic:'owner-resolution-check'}});
+ assert.deepEqual(got,{session:true,drive:true,resolved:true,expectedMatch:true,googleKeys:true});
+ assert.equal(s.reads(),0);
+ const fail=create({OWNER_EMAIL:adminEmail},{sessionEmail:()=>{throw Error('scope');},root:null,jwks:()=>({getResponseCode:()=>503})});
+ assert.deepEqual(fail.getRaw({parameter:{diagnostic:'owner-resolution-check'}}),{session:false,drive:false,resolved:false,expectedMatch:false,googleKeys:false});
+});
