@@ -105,6 +105,7 @@ function doPost(e) {
    return json_({ok:true,rev});
   }
   if(['history_list','history_get','history_put'].includes(body?.action))return history_(p,body);
+  if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
   if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
@@ -214,5 +215,45 @@ function history_(p,body){
   // index comes first so a failed trash cannot leave a broken published link.
   for(const old of removed){try{DriveApp.getFileById(old.fileId).setTrashed(true);}catch(_){}}
   return json_({ok:true,retained:true,entry:historyMeta_(entry)});
+ }finally{lock.releaseLock();}
+}
+
+// Fallback is a single explicit pending submission, NOT the current board.
+// No periodic copy of board.json; successful/obsolete submissions leave only
+// a small high-water receipt, protecting retries and out-of-order requests.
+const FALLBACK_KEY_='whiteboard_pending_post';
+function fallback_(p,body){
+ const token=p.getProperty('VIEW_TOKEN');
+ if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
+ const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try{
+  const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
+  if(body.action==='fallback_get'){
+   if(!existing||!existing.fileId)return json_({ok:true,pending:null});
+   const f=DriveApp.getFileById(existing.fileId);
+   if(!historyPrivate_(f))throw Error('pending not private');
+   const board=validate_(JSON.parse(f.getBlob().getDataAsString('UTF-8')));
+   if(historyId_(board)!==existing.hash)throw Error('invalid pending');
+   return json_({ok:true,pending:{postId:existing.postId,submittedAt:existing.submittedAt,board}});
+  }
+  if(typeof body.postId!=='string'||!/^[a-f0-9-]{36}$/i.test(body.postId))return json_({ok:false,error:'invalid post'});
+  if(body.action==='fallback_ack'){
+   if(!existing||existing.postId!==body.postId||!existing.fileId)return json_({ok:true,cleared:false});
+   const fileId=existing.fileId;delete existing.fileId;
+   p.setProperties({[FALLBACK_KEY_]:JSON.stringify(existing)});
+   try{DriveApp.getFileById(fileId).setTrashed(true);}catch(_){}
+   return json_({ok:true,cleared:true});
+  }
+  if(!Number.isSafeInteger(body.submittedAt)||body.submittedAt<=0||body.submittedAt>Date.now()+60000)return json_({ok:false,error:'invalid post'});
+  const board=validate_(body.board),hash=historyId_(board);
+  if(existing?.postId===body.postId){
+   if(existing.hash!==hash||existing.submittedAt!==body.submittedAt)return json_({ok:false,error:'post id conflict'});
+   return json_({ok:true,queued:!!existing.fileId,duplicate:true});
+  }
+  if(existing&&body.submittedAt<=existing.submittedAt)return json_({ok:true,superseded:true});
+  const file=historyFolder_(p).createFile('pending-'+body.postId+'.json',JSON.stringify(board),'application/json');
+  p.setProperties({[FALLBACK_KEY_]:JSON.stringify({postId:body.postId,submittedAt:body.submittedAt,hash,fileId:file.getId()})});
+  if(existing?.fileId){try{DriveApp.getFileById(existing.fileId).setTrashed(true);}catch(_){}}
+  return json_({ok:true,queued:true});
  }finally{lock.releaseLock();}
 }
