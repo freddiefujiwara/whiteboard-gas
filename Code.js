@@ -175,7 +175,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
-  if(['history_list','history_get','history_put'].includes(body?.action))return history_(p,body);
+  if(['history_list','history_get','history_put','history_delete'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
@@ -227,6 +227,9 @@ function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?
 const HISTORY_LIMIT_=20;
 const HISTORY_INDEX_KEY_='whiteboard_history_index';
 const HISTORY_FOLDER_KEY_='whiteboard_history_folder';
+const HISTORY_DELETED_PREFIX_='whiteboard_history_deleted_';
+const validHistoryId_=id=>typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
+const historyDeleted_=(p,id)=>Boolean(p.getProperty(HISTORY_DELETED_PREFIX_+id));
 function historyId_(board){
  const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(board),Utilities.Charset.UTF_8);
  return digest.map(b=>(b&255).toString(16).padStart(2,'0')).join('');
@@ -253,9 +256,28 @@ function historyFolder_(p){
 function history_(p,body){
  const token=p.getProperty('VIEW_TOKEN');
  if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
- if(body.action==='history_list')return json_({ok:true,entries:historyIndex_(p).map(historyMeta_)});
+ if(body.action==='history_list'){
+  const entries=historyIndex_(p).map(historyMeta_);
+  if(body.knownIds===undefined)return json_({ok:true,entries});
+  if(!Array.isArray(body.knownIds)||body.knownIds.length>HISTORY_LIMIT_||!body.knownIds.every(validHistoryId_))return json_({ok:false,error:'invalid ids'});
+  return json_({ok:true,entries,deletedIds:body.knownIds.filter(id=>historyDeleted_(p,id))});
+ }
+ if(body.action==='history_delete'){
+  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
+  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+  try{
+   if(historyDeleted_(p,body.id))return json_({ok:true,deleted:true});
+   const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
+   // Also allow a local-only figure that has not yet been archived.
+   // Leave a permanent per-ID tombstone so offline devices cannot resurrect the figure.
+   p.setProperties({[HISTORY_DELETED_PREFIX_+body.id]:'1',[HISTORY_INDEX_KEY_]:JSON.stringify(index.filter(e=>e.id!==body.id))});
+   if(entry){try{DriveApp.getFileById(entry.fileId).setTrashed(true);}catch(_){}}
+   return json_({ok:true,deleted:true});
+  }finally{lock.releaseLock();}
+ }
  if(body.action==='history_get'){
-  if(typeof body.id!=='string'||!/^[0-9a-f]{64}$/.test(body.id))return json_({ok:false,error:'invalid id'});
+  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
+  if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
   const entry=historyIndex_(p).find(e=>e.id===body.id);
   if(!entry)return json_({ok:false,error:'not found'});
   const file=DriveApp.getFileById(entry.fileId);
@@ -269,6 +291,7 @@ function history_(p,body){
  const entry={id,rev:body.rev};
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
+  if(historyDeleted_(p,id))return json_({ok:true,retained:false,deleted:true,entry});
   const index=historyIndex_(p),found=index.find(e=>e.id===id);
   if(found){
    // A restored version can have a later live revision. Keep the original

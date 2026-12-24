@@ -78,3 +78,24 @@ test('explicit fallback is private, idempotent and never writes live GAS board',
  const fail=fixture({trashFailure:true});assert.equal(fail.post('publish_fallback',p).queued,true);assert.equal(fail.post('publish_fallback',{...p,postId:id2,submittedAt:t+1}).queued,true);assert.equal(fail.post('fallback_ack',{postId:id2}).cleared,true);
  for(const value of ['', 'short'])assert.equal(fixture({values:{VIEW_TOKEN:value}}).post('fallback_get',{},value).error,'forbidden');
 });
+
+test('delete is authenticated, idempotent, propagated and prevents stale reupload',()=>{
+ const s=fixture();const one=s.post('history_put',{rev:'10',board:board('delete')}).entry;
+ const two=s.post('history_put',{rev:'11',board:board('keep')}).entry;
+ assert.equal(s.post('history_delete',{id:one.id},'wrong').error,'forbidden');
+ assert.equal(s.post('history_delete',{id:'bad'}).error,'invalid id');
+ assert.equal(s.post('history_delete',{id:'0'.repeat(64)}).deleted,true);
+ assert.equal(s.post('history_list',{knownIds:'bad'}).error,'invalid ids');
+ assert.equal(s.post('history_list',{knownIds:Array(21).fill(one.id)}).error,'invalid ids');
+ assert.equal(s.post('history_list',{knownIds:['bad']}).error,'invalid ids');
+ assert.deepEqual(s.post('history_delete',{id:one.id}),{ok:true,deleted:true});
+ assert.deepEqual(s.post('history_delete',{id:one.id}),{ok:true,deleted:true});
+ assert.deepEqual(s.post('history_list',{knownIds:[one.id,two.id]}),{ok:true,entries:[two],deletedIds:[one.id]});
+ assert.equal(s.post('history_get',{id:one.id}).error,'not found');
+ assert.equal(s.post('history_put',{rev:'12',board:board('delete')}).deleted,true);
+ assert.equal(s.allocated(),2);assert.equal(s.files.get('file-1').trashed,true);
+ assert.equal(s.values.board_meta,undefined);
+ const busy=fixture({busy:true});assert.equal(busy.post('history_delete',{id:one.id}).error,'busy');
+ const fail=fixture({trashFailure:true});const x=fail.post('history_put',{rev:'1',board:board('x')}).entry;
+ assert.equal(fail.post('history_delete',{id:x.id}).ok,true);assert.equal(fail.post('history_get',{id:x.id}).error,'not found');
+});
