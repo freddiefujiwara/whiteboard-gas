@@ -1,0 +1,55 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+const source=readFileSync('Code.js','utf8');
+const token='history-view-token'.repeat(3);
+const board=t=>({schema:1,demo:true,orientation:'portrait',objects:[{id:'t',type:'text',x:10,y:10,w:100,h:20,text:t}]});
+function fixture(opts={}){
+ const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,...opts.values};
+ const props={getProperty:k=>values[k],setProperties:o=>Object.assign(values,o)};
+ const files=new Map();let allocated=0,folders=0,releases=0;
+ const owner={getEmail:()=> 'owner@example.invalid'};
+ function privateResource(extra={}){return {isTrashed:()=>!!extra.trashed,getSharingAccess:()=>extra.shared?'ANYONE':'PRIVATE',getViewers:()=>extra.viewers?[{getEmail:()=> 'other@example.invalid'}]:[],getEditors:()=>extra.editors?[{getEmail:()=> 'other@example.invalid'}]:[],getOwner:()=>owner,...extra};}
+ const folder=privateResource({getId:()=> 'folder',createFile:(name,raw,mime)=>{
+  assert.equal(mime,'application/json');assert.match(name,/^[0-9a-f]{64}\.json$/);
+  const id='file-'+(++allocated),file=privateResource({getId:()=>id,raw,name,trashed:false,getBlob:()=>({getDataAsString:()=>file.raw}),isTrashed:()=>file.trashed,setTrashed:v=>{if(opts.trashFailure)throw Error('trash');file.trashed=v;}});
+  files.set(id,file);return file;
+ }});
+ const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>false,releaseLock:()=>{releases++;}})}});
+ new vm.Script(source,{filename:process.cwd()+'/Code.js'}).runInContext(context);
+ const post=(action,payload={},t=token)=>context.doPost({postData:{contents:JSON.stringify({action,token:t,...payload})}});
+ return {post,files,folder,values,allocated:()=>allocated,folders:()=>folders,releases:()=>releases};
+}
+test('authenticated history round trip, no current board changes, stable duplicate and private metadata',()=>{
+ const s=fixture();assert.deepEqual(s.post('history_list'),{ok:true,entries:[]});
+ for(const action of ['history_list','history_get','history_put'])assert.equal(s.post(action,{},'wrong').error,'forbidden');
+ for(const x of ['', 'short'])assert.equal(fixture({values:{VIEW_TOKEN:x}}).post('history_list',{},x).error,'forbidden');
+ const first=s.post('history_put',{rev:'10',board:board('a')});assert.equal(first.ok,true);assert.equal(first.retained,true);assert.match(first.entry.id,/^[0-9a-f]{64}$/);
+ assert.equal(s.folders(),1);assert.equal(s.allocated(),1);assert.equal(s.releases(),1);
+ const second=s.post('history_put',{rev:'11',board:board('a')});assert.deepEqual(second,first);assert.equal(s.allocated(),1);
+ const original=s.post('history_put',{rev:'9',board:board('a')});assert.equal(original.entry.rev,'9');
+ const fetched=s.post('history_get',{id:first.entry.id});assert.equal(fetched.entry.board.orientation,'portrait');assert.equal(fetched.entry.board.objects[0].text,'a');
+ assert.deepEqual(s.post('history_list').entries,[{id:first.entry.id,rev:'9'}]);assert.equal(s.values.board_meta,undefined);
+ assert.equal(s.post('history_get',{id:'bad'}).error,'invalid id');assert.equal(s.post('history_get',{id:1}).error,'invalid id');assert.equal(s.post('history_get',{id:'0'.repeat(64)}).error,'not found');
+ for(const rev of [null,'x','0','1'.repeat(14)])assert.equal(s.post('history_put',{rev,board:board('x')}).error,'invalid revision');
+ assert.equal(s.post('history_put',{rev:'20',board:{...board('x'),demo:false}}).error,'invalid request');
+ assert.equal(fixture({busy:true}).post('history_put',{rev:'20',board:board('x')}).error,'busy');
+});
+test('retention is deterministic by revision and id, older upload is not stored, obsolete app files are trashed',()=>{
+ const s=fixture();let first;for(let i=1;i<=20;i++){const r=s.post('history_put',{rev:String(i),board:board('b'+i)});if(i===1)first=r.entry.id;}
+ const last=s.post('history_put',{rev:'21',board:board('b21')});assert.equal(last.retained,true);
+ const list=s.post('history_list').entries;assert.equal(list.length,20);assert.equal(list[0].id,last.entry.id);assert.equal(list.at(-1).rev,'2');
+ assert.equal(s.post('history_get',{id:first}).error,'not found');assert.equal(s.files.get('file-1').trashed,true);
+ const old=s.post('history_put',{rev:'1',board:board('late old')});assert.equal(old.retained,false);assert.equal(s.allocated(),21);
+ const eq=fixture();const a=eq.post('history_put',{rev:'1',board:board('a')});const b=eq.post('history_put',{rev:'1',board:board('b')});assert.deepEqual(eq.post('history_list').entries.map(e=>e.id),[a.entry.id,b.entry.id].sort());
+ const fail=fixture({trashFailure:true});for(let i=1;i<=21;i++)assert.equal(fail.post('history_put',{rev:String(i),board:board('b'+i)}).ok,true);assert.equal(fail.post('history_list').entries.length,20);
+});
+test('history fails closed on nonprivate folders or snapshots, corrupt content',()=>{
+ const s=fixture();const e=s.post('history_put',{rev:'1',board:board('a')}).entry;const f=s.files.get('file-1');
+ for(const [key,fn] of [['isTrashed',()=>true],['getSharingAccess',()=> 'ANYONE'],['getViewers',()=>[{getEmail:()=> 'other@example.invalid'}]],['getEditors',()=>[{getEmail:()=> 'other@example.invalid'}]]]){const original=s.folder[key];s.folder[key]=fn;assert.equal(s.post('history_put',{rev:'2',board:board('b')}).error,'invalid request');s.folder[key]=original;}
+ for(const [key,fn] of [['isTrashed',()=>true],['getSharingAccess',()=> 'ANYONE'],['getViewers',()=>[{getEmail:()=> 'other@example.invalid'}]],['getEditors',()=>[{getEmail:()=> 'other@example.invalid'}]]]){const original=f[key];f[key]=fn;assert.equal(s.post('history_get',{id:e.id}).error,'not found');f[key]=original;}
+ f.getEditors=()=>[{getEmail:()=> 'owner@example.invalid'}];assert.equal(s.post('history_get',{id:e.id}).ok,true);
+ f.raw=JSON.stringify(board('tampered'));assert.equal(s.post('history_get',{id:e.id}).error,'invalid snapshot');
+});
