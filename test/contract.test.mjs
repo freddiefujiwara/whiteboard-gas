@@ -2,8 +2,17 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {createHmac} from 'node:crypto';
+import {generateKeyPairSync,sign} from 'node:crypto';
 const src=readFileSync('Code.js','utf8');
+const jwtLibrary=readFileSync('JwtLibrary.js','utf8');
+const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+const jwk={...publicKey.export({format:'jwk'}),kid:'fixture-key',alg:'RS256',use:'sig'};
+const adminSubject='google-owner-id';
+const b64=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+function credential(claims={},headers={}){
+ const data=b64({alg:'RS256',kid:jwk.kid,...headers})+'.'+b64({iss:'https://accounts.google.com',aud:'client-id',sub:adminSubject,exp:Math.floor(Date.now()/1000)+300,...claims});
+ return data+'.'+sign('RSA-SHA256',Buffer.from(data),privateKey).toString('base64url');
+}
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(extra={},opts={}){
  let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true;
@@ -12,10 +21,11 @@ function create(extra={},opts={}){
  const f={getName:()=>opts.name??'board.json',isTrashed:()=>!!opts.trashed,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
- const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={Utilities:{computeHmacSha256Signature:(value,key)=>[...createHmac('sha256',key).update(value).digest()].map(x=>x>127?x-256:x)},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
+ const context={ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  const c=vm.createContext(context);
+ new vm.Script(jwtLibrary,{filename:'JwtLibrary.js'}).runInContext(c);
  new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
  return {context:c,store,fetchCalls,get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
 }
@@ -91,7 +101,7 @@ test('missing chunk is treated as empty when loading from properties',()=>{
 });
 const authInfo={aud:'client-id',email:'owner@example.invalid',email_verified:'true'};
 function authCreate(info=authInfo,code=200,extra={}){
- return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'other@example.invalid, owner@example.invalid',...extra},
+ return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'other@example.invalid, owner@example.invalid',MAGIC_ADMIN_GOOGLE_SUB:adminSubject,...extra},
   {fetch:()=>({getResponseCode:()=>code,getContentText:()=>JSON.stringify(info)})});
 }
 test('auth returns endpoint for an allowed verified account',()=>{
@@ -236,13 +246,13 @@ test('only verified Google owners can administer magic links',()=>{
  for(const action of ['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke']){
   assert.equal(s.post({action,token:before}).error,'forbidden');
   assert.equal(s.post({action,token:s.store.VIEW_TOKEN}).error,'forbidden');
-  assert.equal(authCreate({...authInfo,email:'intruder@example.invalid'}).post({action,credential:'valid-but-not-owner'}).error,'forbidden');
+  assert.equal(s.post({action,credential:credential({sub:'other-google-account'})}).error,'forbidden');
  }
  assert.equal(s.store.MAGIC_TOKEN,before);
- const status=s.post({action:'magic_admin_status',credential:'owner'});assert.equal(status.ok,true);assert.equal(status.active,true);assert.equal(status.token,before);assert.match(status.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);assert.equal(s.post({action:'magic_admin_status',adminToken:status.adminToken}).ok,true);
+ const status=s.post({action:'magic_admin_status',credential:credential()});assert.equal(status.ok,true);assert.equal(status.active,true);assert.equal(status.token,before);assert.ok(status.expiresAt>Date.now()/1000);assert.equal(status.adminToken,undefined);
 });
 test('owner can issue, rotate and revoke without changing other tokens or current board',()=>{
- const s=authCreate(),cred={credential:'owner'},prev=s.store.MAGIC_TOKEN,newToken='a'.repeat(64),nextToken='b'.repeat(64);
+ const s=authCreate(),cred={credential:credential()},prev=s.store.MAGIC_TOKEN,newToken='a'.repeat(64),nextToken='b'.repeat(64);
  const view=s.store.VIEW_TOKEN,key=s.store.BOARD_WRITE_KEY;
  assert.equal(s.post({...cred,action:'magic_admin_issue',expectedToken:prev,newToken}).error,'conflict');
  assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:'stale',newToken}).error,'conflict');
@@ -254,41 +264,46 @@ test('owner can issue, rotate and revoke without changing other tokens or curren
  assert.equal(s.post({key:prev,board:fixture}).error,'forbidden');
  assert.equal(s.post({action:'magic',token:newToken}).ok,true);
  assert.equal(s.post({...cred,action:'magic_admin_revoke',expectedToken:prev}).error,'conflict');
- const revoked=s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken});assert.equal(revoked.ok,true);assert.equal(revoked.active,false);assert.equal(revoked.token,null);assert.match(revoked.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);
+ const revoked=s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken});assert.equal(revoked.ok,true);assert.equal(revoked.active,false);assert.equal(revoked.token,null);assert.equal(revoked.adminToken,undefined);
  assert.equal(s.post({action:'magic',token:newToken}).error,'forbidden');
  assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:null,newToken:nextToken}).error,'conflict');
  assert.equal(s.post({...cred,action:'magic_admin_issue',expectedToken:null,newToken:nextToken}).token,nextToken);
  assert.equal(s.store.VIEW_TOKEN,view);assert.equal(s.store.BOARD_WRITE_KEY,key);assert.equal(s.reads(),0);
 });
 test('magic management rejects busy lock and preserves existing token',()=>{
- const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},{busy:true,fetch:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify(authInfo)})});
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid',MAGIC_ADMIN_GOOGLE_SUB:adminSubject},{busy:true,fetch:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify(authInfo)})});
  const before=s.store.MAGIC_TOKEN;
- assert.equal(s.post({action:'magic_admin_revoke',credential:'owner',expectedToken:before}).error,'busy');
+ assert.equal(s.post({action:'magic_admin_revoke',credential:credential(),expectedToken:before}).error,'busy');
  assert.equal(s.store.MAGIC_TOKEN,before);
 });
 
-test('google login issues an admin token for the shared session; magic login does not',()=>{
+test('view and magic login only return the viewing session; retired admin proof is never accepted',()=>{
  const s=authCreate();
  const ok=s.post({action:'auth',credential:'owner'});
- assert.equal(ok.admin,true);assert.match(ok.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);
- // Admin operations accept the token without a fresh Google credential.
- assert.equal(s.post({action:'magic_admin_status',adminToken:ok.adminToken}).ok,true);
+ assert.equal(ok.ok,true);assert.equal(ok.adminToken,undefined);
  const magic=s.post({action:'magic',token:'magic-token'.repeat(4)});
- assert.equal(magic.admin,false);assert.equal(magic.adminToken,undefined);
- assert.equal(s.post({action:'magic_admin_status',adminToken:magic.viewToken}).error,'forbidden');
+ assert.equal(magic.ok,true);assert.equal(magic.adminToken,undefined);
+ for(const proof of ['legacy-admin-token',ok.viewToken,magic.viewToken])assert.equal(s.post({action:'magic_admin_status',adminToken:proof}).error,'forbidden');
 });
-test('admin token rejects expired, malformed, forged and unconfigured cases',()=>{
- const s=authCreate();
- const ok=s.post({action:'auth',credential:'owner'});
- const [v,exp,sig]=ok.adminToken.split('.');
- assert.equal(s.post({action:'magic_admin_status',adminToken:`${v}.${Number(exp)-40*24*60*60*1000}.${sig}`}).error,'forbidden');
- assert.equal(s.post({action:'magic_admin_status',adminToken:'garbage'}).error,'forbidden');
- assert.equal(s.post({action:'magic_admin_status',adminToken:`v1.${exp}.${'0'.repeat(64)}`}).error,'forbidden');
- assert.equal(s.post({action:'magic_admin_status',adminToken:123}).error,'forbidden');
- const secret=authCreate(authInfo,200,{ADMIN_TOKEN_SECRET:'dedicated-secret'});
- const issued=secret.post({action:'auth',credential:'owner'});
- assert.equal(secret.post({action:'magic_admin_status',adminToken:issued.adminToken}).ok,true);
- assert.equal(s.post({action:'magic_admin_status',adminToken:issued.adminToken}).error,'forbidden');
- const bare=create({VIEW_TOKEN:''});
- assert.equal(bare.post({action:'magic_admin_status',adminToken:ok.adminToken}).error,'forbidden');
+test('admin verification requires valid Google identity claims, configured subject and an unexpired verified ID token',()=>{
+ const s=authCreate(),action='magic_admin_status';
+ const jwt=credential();
+ for(const cred of [undefined,{},'x'.repeat(12001),'bad','a.b.c',credential({}, {alg:'not-rs256'}),credential({}, {kid:4}),credential({aud:'other'}),credential({sub:'other'}),credential({iss:'other'}),credential({exp:null}),credential({exp:60}),credential({}, {kid:'unknown'}),jwt.slice(0,jwt.lastIndexOf('.')+1)+'AA']){
+  assert.equal(s.post({action,credential:cred}).error,'forbidden');
+ }
+ assert.equal(authCreate(authInfo,200,{MAGIC_ADMIN_GOOGLE_SUB:''}).post({action,credential:jwt}).error,'forbidden');
+ assert.equal(authCreate(authInfo,200,{GOOGLE_CLIENT_ID:''}).post({action,credential:jwt}).error,'forbidden');
+ assert.equal(s.post({action,credential:jwt}).ok,true);
+ assert.equal(s.post({action,credential:jwt}).ok,true);
+ assert.equal(s.fetchCalls.filter(([u])=>u.endsWith('/certs')).length,1);
+ const otherKey=generateKeyPairSync('rsa',{modulusLength:2048}).publicKey.export({format:'jwk'});
+ const mismatch=create({GOOGLE_CLIENT_ID:'client-id',MAGIC_ADMIN_GOOGLE_SUB:adminSubject},{jwks:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[{...jwk,...otherKey}]})})});
+ assert.equal(mismatch.post({action,credential:jwt}).error,'forbidden');
+ const falseVerifier=authCreate();
+ falseVerifier.context.WhiteboardJwt={...falseVerifier.context.WhiteboardJwt,verify:()=>false};
+ assert.equal(falseVerifier.post({action,credential:jwt}).error,'forbidden');
+ const unavailable=create({GOOGLE_CLIENT_ID:'client-id',MAGIC_ADMIN_GOOGLE_SUB:adminSubject},{jwks:()=>({getResponseCode:()=>503})});
+ assert.equal(unavailable.post({action,credential:jwt}).error,'google auth unavailable');
+ const uncached=create({GOOGLE_CLIENT_ID:'client-id',MAGIC_ADMIN_GOOGLE_SUB:adminSubject},{noCache:true});
+ assert.equal(uncached.post({action,credential:jwt}).ok,true);
 });

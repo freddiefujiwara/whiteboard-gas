@@ -70,3 +70,11 @@ The `history_list`, `history_get`, and `history_put` POST actions require the ex
 - `history_list`: `{action, token}` → `{ok, entries:[{id,rev}]}`
 - `history_get`: `{action, token, id}` → `{ok, entry:{id,rev,board}}`
 - `history_put`: `{action, token, rev, board}` → `{ok, retained, entry:{id,rev}}`
+
+## 鍵画面の Google 認証
+
+`MAGIC_ADMIN_GOOGLE_SUB` にデプロイ担当者本人の Google アカウントの `sub` を設定します。本番・ステージングで個別に確認してください。設定がない場合は鍵の管理だけ拒否します。共有リンク・閲覧・投稿の設定は変わりません。
+
+管理 API は Google が署名した、クライアント ID と所有者が一致する期限内の ID トークンだけを受け付けます。以前の独自管理者トークンを発行・再発行・受け付けません。共有リンク・閲覧用のトークンは引き続き別物です。既存の公開デプロイが古い版を指していないことも切替時に確認してください。
+
+`JwtLibrary.js` は `npm ci && npm run build:gas` で再生成する配布用ファイルです。依存のライセンスは `LICENSE.node-forge` にあります。同梱するため、既存の GitHub Actions はマージ後に自動デプロイできます。手動の `clasp push` の前にも再生成とテストを実行してください。

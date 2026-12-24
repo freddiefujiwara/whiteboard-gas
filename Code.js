@@ -63,39 +63,46 @@ function ownerCredential_(p,credential){
  const info=JSON.parse(res.getContentText());
  return info.aud===clientId&&owners.includes(info.email)&&info.email_verified==='true';
 }
-// A Google login also issues a 30-day admin token for the shared session, so
-// magic administration does not depend on the ~1-hour Google credential.
-// A magic-link login never receives one: same session, no admin permission.
-function adminSecret_(p){return p.getProperty('ADMIN_TOKEN_SECRET')||p.getProperty('VIEW_TOKEN')||'';}
-function adminSignature_(p,exp){
- const bytes=Utilities.computeHmacSha256Signature('wb-admin:'+exp,adminSecret_(p));
- return bytes.map(b=>(b<0?b+256:b).toString(16).padStart(2,'0')).join('');
+// The owner of the deployment supplies a stable Google Account subject.
+// The public viewer allowlist does not grant authority over shared links.
+const ADMIN_ISSUERS=['accounts.google.com','https://accounts.google.com'];
+const GOOGLE_KEYS='https://www.googleapis.com/oauth2/v3/certs';
+function googleKeys_(){
+ const cache=cache_(),id='google:openid:certs';
+ const hit=cache?.get(id);
+ if(hit)return JSON.parse(hit);
+ const res=UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true});
+ if(res.getResponseCode()!==200)throw Error('google auth unavailable');
+ const keys=JSON.parse(res.getContentText()).keys;
+ cache?.put(id,JSON.stringify(keys),300);
+ return keys;
 }
-function issueAdminToken_(p){
- const exp=Date.now()+30*24*60*60*1000;
- return 'v1.'+exp+'.'+adminSignature_(p,exp);
-}
-function validAdminToken_(p,token){
- if(typeof token!=='string'||!adminSecret_(p))return false;
- const m=token.match(/^v1\.(\d{10,16})\.([a-f0-9]{64})$/);
- return Boolean(m)&&Number(m[1])>Date.now()&&adminSignature_(p,m[1])===m[2];
+function adminGoogleExpiry_(p,credential){
+ const aud=p.getProperty('GOOGLE_CLIENT_ID'),owner=p.getProperty('MAGIC_ADMIN_GOOGLE_SUB');
+ if(!aud||!owner||typeof credential!=='string'||credential.length>12000)return 0;
+ const parts=credential.split('.');
+ if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)))return 0;
+ let header,claims;
+ try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return 0;}
+ if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||claims.sub!==owner||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
+ const key=googleKeys_().find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
+ if(!key)return 0;
+ try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])?claims.exp:0;}catch(_){return 0;}
 }
 function auth_(p,id,body){
  const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
  if(!endpoint||!viewToken||!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
- return json_({ok:true,endpoint,viewToken,boardFileId:id,admin:true,adminToken:issueAdminToken_(p)});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 
-// Every authorized admin response re-issues the admin token, so the shared
-// session rolls forward instead of expiring 30 days after the Google login.
-// Administration is deliberately NOT authorized by MAGIC_TOKEN or VIEW_TOKEN.
-// It requires the admin token issued at Google login (or a fresh verified
-// owner Google ID token). Revocation
-// disables future link exchanges and legacy magic writes, not issued VIEW_TOKENs.
+// Only a current Google ID token for the configured deployment owner can
+// administer links. Legacy Whiteboard admin, view and magic tokens cannot.
 function magicAdmin_(p,body){
- if(!validAdminToken_(p,body.adminToken)&&!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
+ let expiresAt;
+ try{expiresAt=adminGoogleExpiry_(p,body.credential);}catch(_){return json_({ok:false,error:'google auth unavailable'});}
+ if(!expiresAt)return json_({ok:false,error:'forbidden'});
  const current=()=>p.getProperty('MAGIC_TOKEN')||'';
- const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null,adminToken:issueAdminToken_(p)});};
+ const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null,expiresAt});};
  if(body.action==='magic_admin_status')return state();
  const lock=LockService.getScriptLock();
  if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
@@ -119,7 +126,7 @@ function magicAdmin_(p,body){
 function magic_(p,id,body){
  const token=p.getProperty('MAGIC_TOKEN'), endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
  if(!token||token.length<32||typeof body.token!=='string'||body.token!==token||!endpoint||!viewToken)return json_({ok:false,error:'forbidden'});
- return json_({ok:true,endpoint,viewToken,boardFileId:id,admin:false});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 function doGet(e) {
  try {
