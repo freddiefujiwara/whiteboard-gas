@@ -7,7 +7,7 @@ const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(extra={},opts={}){
  let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true;
  const store={BOARD_WRITE_KEY:'test-key'.repeat(5),MAGIC_TOKEN:'magic-token'.repeat(4),REALTIME_ENDPOINT:'https://example.invalid/wb/',VIEW_TOKEN:'view-token',...extra};
- const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],setProperties:o=>Object.assign(store,o)};
+ const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],setProperties:o=>Object.assign(store,o),deleteProperty:k=>{delete store[k];}};
  const f={getName:()=>opts.name??'board.json',isTrashed:()=>!!opts.trashed,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
@@ -228,4 +228,40 @@ test('orientation survives both authenticated write paths, cache and property re
   assert.equal(s.post({action:'write_view',token,board:{...fixture,orientation}}).ok,false);
  }
  assert.equal(read().orientation,undefined);
+});
+
+test('only verified Google owners can administer magic links',()=>{
+ const s=authCreate(),before=s.store.MAGIC_TOKEN;
+ for(const action of ['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke']){
+  assert.equal(s.post({action,token:before}).error,'forbidden');
+  assert.equal(s.post({action,token:s.store.VIEW_TOKEN}).error,'forbidden');
+  assert.equal(authCreate({...authInfo,email:'intruder@example.invalid'}).post({action,credential:'valid-but-not-owner'}).error,'forbidden');
+ }
+ assert.equal(s.store.MAGIC_TOKEN,before);
+ assert.deepEqual(s.post({action:'magic_admin_status',credential:'owner'}),{ok:true,active:true,token:before});
+});
+test('owner can issue, rotate and revoke without changing other tokens or current board',()=>{
+ const s=authCreate(),cred={credential:'owner'},prev=s.store.MAGIC_TOKEN,newToken='a'.repeat(64),nextToken='b'.repeat(64);
+ const view=s.store.VIEW_TOKEN,key=s.store.BOARD_WRITE_KEY;
+ assert.equal(s.post({...cred,action:'magic_admin_issue',expectedToken:prev,newToken}).error,'conflict');
+ assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:'stale',newToken}).error,'conflict');
+ assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:prev,newToken:'weak'}).error,'invalid token');
+ assert.equal(s.store.MAGIC_TOKEN,prev);
+ assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:prev,newToken}).token,newToken);
+ assert.equal(s.post({action:'magic',token:prev}).error,'forbidden');
+ assert.equal(s.post({action:'read',token:prev}).error,'forbidden');
+ assert.equal(s.post({key:prev,board:fixture}).error,'forbidden');
+ assert.equal(s.post({action:'magic',token:newToken}).ok,true);
+ assert.equal(s.post({...cred,action:'magic_admin_revoke',expectedToken:prev}).error,'conflict');
+ assert.deepEqual(s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken}),{ok:true,active:false,token:null});
+ assert.equal(s.post({action:'magic',token:newToken}).error,'forbidden');
+ assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:null,newToken:nextToken}).error,'conflict');
+ assert.equal(s.post({...cred,action:'magic_admin_issue',expectedToken:null,newToken:nextToken}).token,nextToken);
+ assert.equal(s.store.VIEW_TOKEN,view);assert.equal(s.store.BOARD_WRITE_KEY,key);assert.equal(s.reads(),0);
+});
+test('magic management rejects busy lock and preserves existing token',()=>{
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},{busy:true,fetch:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify(authInfo)})});
+ const before=s.store.MAGIC_TOKEN;
+ assert.equal(s.post({action:'magic_admin_revoke',credential:'owner',expectedToken:before}).error,'busy');
+ assert.equal(s.store.MAGIC_TOKEN,before);
 });
