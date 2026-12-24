@@ -356,6 +356,7 @@ const HISTORY_LIMIT_=20;
 const HISTORY_INDEX_KEY_='whiteboard_history_index';
 const HISTORY_FOLDER_KEY_='whiteboard_history_folder';
 const HISTORY_DELETED_PREFIX_='whiteboard_history_deleted_';
+const historyUpdateEnabled_=p=>p.getProperty('HISTORY_UPDATE_ENABLED')==='true';
 const validHistoryId_=id=>typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
 const historyDeleted_=(p,id)=>Boolean(p.getProperty(HISTORY_DELETED_PREFIX_+id));
 function historyId_(board){
@@ -419,12 +420,14 @@ function history_(p,body){
   const board=updating?validate_(body.board):null;
   const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   try{
+   const enabled=historyUpdateEnabled_(p);
+   if(updating&&!enabled)return json_({ok:false,error:'history update disabled'});
    if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    if(!entry)return json_({ok:false,error:'not found'});
    const snapshot=historySnapshot_(entry);
    if(!snapshot.ok)return json_(snapshot);
-   if(!updating)return json_(body.edit===true?{...snapshot,editable:true}:snapshot);
+   if(!updating)return json_(body.edit===true&&enabled?{...snapshot,editable:true}:snapshot);
    const contentId=historyId_(board),current=entry.contentId??entry.id;
    // Identical retry is safe even if a previous response was lost.
    if(contentId===current)return json_({ok:true,entry:historyMeta_(entry)});

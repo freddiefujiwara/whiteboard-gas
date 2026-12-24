@@ -138,7 +138,7 @@ test('insert auth branches and flag upgrade on existing entry',()=>{
 
 
 test('update preserves legacy URL, order and insert flag; verifies new content and stale writers',()=>{
- const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}});
+ const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40),HISTORY_UPDATE_ENABLED:'true'}});
  const b=s.post('insert_history',{board:board('old')}).entry;
  const a=s.post('history_put',{rev:'10',board:board('earlier')}).entry;
  const params={id:b.id,expectedContentId:b.id,board:board('new')};
@@ -168,7 +168,7 @@ test('update preserves legacy URL, order and insert flag; verifies new content a
 });
 
 test('update rejects a nonprivate or corrupt snapshot and a failed index change preserves the last version',()=>{
- const o={},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
+ const o={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
  const params={id:a.id,expectedContentId:a.id,board:board('update')};
  const f=s.files.get('file-1'),original=f.raw;
  f.raw=JSON.stringify(board('broken'));assert.equal(s.post('history_update',params).error,'invalid snapshot');
@@ -181,4 +181,22 @@ test('update rejects a nonprivate or corrupt snapshot and a failed index change 
  assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'update');
  assert.equal(fixture({busy:true}).post('history_get',{id:a.id}).error,'busy');
  assert.equal(fixture({busy:true}).post('history_update',params).error,'busy');
+});
+
+
+test('history edit is off by default and disabling it never hides saved edits',()=>{
+ const s=fixture(),a=s.post('history_put',{rev:'1',board:board('original')}).entry;
+ const params={id:a.id,expectedContentId:a.id,board:board('edited')};
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
+ assert.equal(s.post('history_update',params).error,'history update disabled');
+ assert.equal(s.allocated(),1);
+ s.values.HISTORY_UPDATE_ENABLED='true';
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,true);
+ const after=s.post('history_update',params).entry;
+ delete s.values.HISTORY_UPDATE_ENABLED;
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
+ assert.equal(s.post('history_get',{id:a.id}).entry.contentId,after.contentId);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'edited');
+ assert.equal(s.post('history_update',{...params,expectedContentId:after.contentId,board:board('must not save')}).error,'history update disabled');
+ assert.equal(s.allocated(),2);
 });
