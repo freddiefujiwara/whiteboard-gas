@@ -13,7 +13,7 @@ function fixture(opts={}){
  const owner={getEmail:()=> 'owner@example.invalid'};
  function privateResource(extra={}){return {isTrashed:()=>!!extra.trashed,getSharingAccess:()=>extra.shared?'ANYONE':'PRIVATE',getViewers:()=>extra.viewers?[{getEmail:()=> 'other@example.invalid'}]:[],getEditors:()=>extra.editors?[{getEmail:()=> 'other@example.invalid'}]:[],getOwner:()=>owner,...extra};}
  const folder=privateResource({getId:()=> 'folder',createFile:(name,raw,mime)=>{
-  assert.equal(mime,'application/json');assert.match(name,/^[0-9a-f]{64}\.json$/);
+  assert.equal(mime,'application/json');assert.match(name,/^(?:[0-9a-f]{64}|pending-[0-9a-f-]{36})\.json$/);
   const id='file-'+(++allocated),file=privateResource({getId:()=>id,raw,name,trashed:false,getBlob:()=>({getDataAsString:()=>file.raw}),isTrashed:()=>file.trashed,setTrashed:v=>{if(opts.trashFailure)throw Error('trash');file.trashed=v;}});
   files.set(id,file);return file;
  }});
@@ -52,4 +52,29 @@ test('history fails closed on nonprivate folders or snapshots, corrupt content',
  for(const [key,fn] of [['isTrashed',()=>true],['getSharingAccess',()=> 'ANYONE'],['getViewers',()=>[{getEmail:()=> 'other@example.invalid'}]],['getEditors',()=>[{getEmail:()=> 'other@example.invalid'}]]]){const original=f[key];f[key]=fn;assert.equal(s.post('history_get',{id:e.id}).error,'not found');f[key]=original;}
  f.getEditors=()=>[{getEmail:()=> 'owner@example.invalid'}];assert.equal(s.post('history_get',{id:e.id}).ok,true);
  f.raw=JSON.stringify(board('tampered'));assert.equal(s.post('history_get',{id:e.id}).error,'invalid snapshot');
+});
+
+test('explicit fallback is private, idempotent and never writes live GAS board',()=>{
+ const s=fixture(),t=Date.now()-1000,id='a'.repeat(36),id2='b'.repeat(36),b=board('first'),p={postId:id,submittedAt:t,board:b};
+ for(const action of ['publish_fallback','fallback_get','fallback_ack'])assert.equal(s.post(action,{},'wrong').error,'forbidden');
+ assert.deepEqual(s.post('fallback_get'),{ok:true,pending:null});assert.equal(s.post('publish_fallback',{}).error,'invalid post');
+ for(const submittedAt of [0,1.5,Date.now()+100000])assert.equal(s.post('publish_fallback',{...p,submittedAt}).error,'invalid post');
+ assert.equal(fixture({busy:true}).post('publish_fallback',p).error,'busy');
+ assert.deepEqual(s.post('publish_fallback',p),{ok:true,queued:true});assert.equal(s.allocated(),1);
+ assert.deepEqual(s.post('publish_fallback',p),{ok:true,queued:true,duplicate:true});assert.equal(s.allocated(),1);
+ assert.equal(s.post('publish_fallback',{...p,board:board('conflict')}).error,'post id conflict');
+ assert.equal(s.post('publish_fallback',{...p,submittedAt:t+1}).error,'post id conflict');
+ const get=s.post('fallback_get');assert.equal(get.pending.board.objects[0].text,'first');assert.equal(get.pending.postId,id);assert.equal(get.pending.submittedAt,t);
+ const f=s.files.get('file-1');f.raw=JSON.stringify(board('tampered'));assert.equal(s.post('fallback_get').ok,false);f.raw=JSON.stringify(get.pending.board);
+ f.getSharingAccess=()=> 'ANYONE';assert.equal(s.post('fallback_get').ok,false);f.getSharingAccess=()=> 'PRIVATE';
+ assert.equal(s.post('publish_fallback',{...p,postId:id2,submittedAt:t-1}).superseded,true);
+ assert.equal(s.post('fallback_ack',{postId:id2}).cleared,false);
+ assert.equal(s.post('publish_fallback',{...p,postId:id2,submittedAt:t+1,board:board('new')}).queued,true);assert.equal(f.trashed,true);
+ assert.equal(s.post('fallback_ack',{postId:id}).cleared,false);
+ assert.equal(s.post('fallback_ack',{postId:id2}).cleared,true);assert.equal(s.files.get('file-2').trashed,true);
+ assert.deepEqual(s.post('fallback_get'),{ok:true,pending:null});assert.equal(s.post('fallback_ack',{postId:id2}).cleared,false);
+ assert.equal(s.post('publish_fallback',{...p,postId:id2,submittedAt:t+1,board:board('new')}).queued,false);
+ assert.equal(s.post('publish_fallback',p).superseded,true);assert.equal(s.values.board_meta,undefined);
+ const fail=fixture({trashFailure:true});assert.equal(fail.post('publish_fallback',p).queued,true);assert.equal(fail.post('publish_fallback',{...p,postId:id2,submittedAt:t+1}).queued,true);assert.equal(fail.post('fallback_ack',{postId:id2}).cleared,true);
+ for(const value of ['', 'short'])assert.equal(fixture({values:{VIEW_TOKEN:value}}).post('fallback_get',{},value).error,'forbidden');
 });
