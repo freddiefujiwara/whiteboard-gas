@@ -146,6 +146,10 @@ function doGet(e) {
  // no account fields, credentials, or board data are returned.
  if(e?.parameter?.diagnostic==='owner-resolution-check'){
   const safely=f=>{try{return !!f();}catch(_){return false;}};
+  const probe=url=>{
+   try{return String(UrlFetchApp.fetch(url,{muteHttpExceptions:true}).getResponseCode());}
+   catch(error){const message=String(error?.message??error);return /permission|authoriz|scope/i.test(message)?'denied':/quota|limit|invoked too many/i.test(message)?'quota':'other';}
+  };
   const expected=PropertiesService.getScriptProperties().getProperty('OWNER_EMAIL')?.trim().toLowerCase();
   return json_({
    session:safely(()=>Session.getEffectiveUser().getEmail()),
@@ -158,6 +162,8 @@ function doGet(e) {
    cached:safely(()=>cache_()&&cache_().get('google:openid:certs')),
    driveCache:safely(()=>cache_()&&cache_().get('board:current')),
    otherGoogleHost:safely(()=>UrlFetchApp.fetch('https://accounts.google.com/.well-known/openid-configuration',{muteHttpExceptions:true}).getResponseCode()===200),
+   jwksProbe:probe(GOOGLE_KEYS),
+   alternateProbe:probe('https://oauth2.googleapis.com/tokeninfo'),
   });
  }
  try {
