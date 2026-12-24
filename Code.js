@@ -175,7 +175,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
-  if(['history_list','history_get','history_put','history_delete'].includes(body?.action))return history_(p,body);
+  if(['history_list','history_get','history_put','history_delete','insert_history'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
@@ -236,7 +236,7 @@ function historyId_(board){
 }
 function historySort_(entries){return entries.sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id));}
 function historyIndex_(p){return JSON.parse(p.getProperty(HISTORY_INDEX_KEY_)||'[]');}
-function historyMeta_(e){return {id:e.id,rev:e.rev};}
+function historyMeta_(e){return {id:e.id,rev:e.rev,...(e.inserted?{inserted:true}:{})};}
 function historyPrivate_(resource){
  if(resource.isTrashed()||resource.getSharingAccess()!==DriveApp.Access.PRIVATE)return false;
  const owner=resource.getOwner().getEmail();
@@ -255,7 +255,9 @@ function historyFolder_(p){
 }
 function history_(p,body){
  const token=p.getProperty('VIEW_TOKEN');
- if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
+ const writeKey=p.getProperty('BOARD_WRITE_KEY'),magic=p.getProperty('MAGIC_TOKEN');
+ const byKey=body.action==='insert_history'&&typeof body.key==='string'&&((writeKey&&writeKey.length>=32&&body.key===writeKey)||(magic&&magic.length>=32&&body.key===magic));
+ if(!byKey&&(!token||token.length<32||body.token!==token))return json_({ok:false,error:'forbidden'});
  if(body.action==='history_list'){
   const entries=historyIndex_(p).map(historyMeta_);
   if(body.knownIds===undefined)return json_({ok:true,entries});
@@ -286,14 +288,18 @@ function history_(p,body){
   if(historyId_(board)!==entry.id)return json_({ok:false,error:'invalid snapshot'});
   return json_({ok:true,entry:{...historyMeta_(entry),board}});
  }
- if(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0)return json_({ok:false,error:'invalid revision'});
+ const inserting=body.action==='insert_history';
+ if(!inserting&&(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0))return json_({ok:false,error:'invalid revision'});
  const board=validate_(body.board),id=historyId_(board);
- const entry={id,rev:body.rev};
+ const entry={id,rev:inserting?'0':body.rev,...(inserting||body.inserted===true?{inserted:true}:{})};
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
   if(historyDeleted_(p,id))return json_({ok:true,retained:false,deleted:true,entry});
   const index=historyIndex_(p),found=index.find(e=>e.id===id);
+  if(inserting)entry.rev=String(Math.max(Date.now(),...index.map(e=>Number(e.rev)+1)));
   if(found){
+   if(inserting){found.rev=entry.rev;found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});return json_({ok:true,retained:true,inserted:true,entry:historyMeta_(found)});}
+   if(entry.inserted&&!found.inserted){found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
    // A restored version can have a later live revision. Keep the original
    // observed history position instead of moving it to the front of the list.
    if(Number(entry.rev)<Number(found.rev)){found.rev=entry.rev;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
@@ -308,7 +314,7 @@ function history_(p,body){
   // Prune only files created and tracked by this history index. Updating the
   // index comes first so a failed trash cannot leave a broken published link.
   for(const old of removed){try{DriveApp.getFileById(old.fileId).setTrashed(true);}catch(_){}}
-  return json_({ok:true,retained:true,entry:historyMeta_(entry)});
+  return json_({ok:true,retained:true,...(inserting?{inserted:true}:{}),entry:historyMeta_(entry)});
  }finally{lock.releaseLock();}
 }
 

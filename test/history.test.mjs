@@ -99,3 +99,39 @@ test('delete is authenticated, idempotent, propagated and prevents stale reuploa
  const fail=fixture({trashFailure:true});const x=fail.post('history_put',{rev:'1',board:board('x')}).entry;
  assert.equal(fail.post('history_delete',{id:x.id}).ok,true);assert.equal(fail.post('history_get',{id:x.id}).error,'not found');
 });
+test('insert_history adds to history without touching live board',()=>{
+ const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}});
+ const r=s.post('insert_history',{board:board('ins1')});
+ assert.equal(r.ok,true);assert.equal(r.inserted,true);assert.equal(r.entry.inserted,true);
+ const r2=s.post('insert_history',{board:board('ins2')});
+ assert.ok(Number(r2.entry.rev)>Number(r.entry.rev));
+ assert.deepEqual(s.post('history_list').entries.map(e=>e.inserted),[true,true]);
+ assert.equal(s.post('history_get',{id:r.entry.id}).entry.inserted,true);
+ assert.equal(s.values.board_meta,undefined);
+ // write-key auth for AI-side insertion, wrong key rejected
+ const byKey=s.post('insert_history',{board:board('ins3'),key:'w'.repeat(40)},'wrong');
+ assert.equal(byKey.ok,true);
+ assert.equal(s.post('insert_history',{board:board('x'),key:'bad'},'wrong').error,'forbidden');
+ // re-inserting an existing figure moves it to the inserted side
+ const again=s.post('insert_history',{board:board('ins1')});
+ assert.equal(again.entry.id,r.entry.id);assert.ok(Number(again.entry.rev)>Number(r2.entry.rev));
+});
+
+test('insert via magic key and history_put keeps inserted flag',()=>{
+ const s=fixture({values:{MAGIC_TOKEN:'m'.repeat(40)}});
+ const r=s.post('insert_history',{board:board('magic ins'),key:'m'.repeat(40)},'wrong');
+ assert.equal(r.ok,true);
+ const put=s.post('history_put',{rev:r.entry.rev,board:board('magic ins'),inserted:true});
+ assert.equal(put.entry.inserted,true);
+});
+test('insert auth branches and flag upgrade on existing entry',()=>{
+ const s=fixture({values:{BOARD_WRITE_KEY:'short',MAGIC_TOKEN:'m'.repeat(40)}});
+ assert.equal(s.post('insert_history',{board:board('a'),key:123},'wrong').error,'forbidden');
+ assert.equal(s.post('insert_history',{board:board('a'),key:'m'.repeat(40)},'wrong').ok,true);
+ const t=fixture();
+ const e=t.post('history_put',{rev:'10',board:board('up')}).entry;
+ assert.equal(e.inserted,undefined);
+ const up=t.post('history_put',{rev:'10',board:board('up'),inserted:true});
+ assert.equal(up.entry.inserted,true);
+ assert.equal(t.post('history_put',{rev:'10',board:board('up')}).entry.inserted,true);
+});
