@@ -63,8 +63,8 @@ function ownerCredential_(p,credential){
  const info=JSON.parse(res.getContentText());
  return info.aud===clientId&&owners.includes(info.email)&&info.email_verified==='true';
 }
-// The owner of the deployment supplies a stable Google Account subject.
-// The public viewer allowlist does not grant authority over shared links.
+// The deployment runs as its owner. The viewing allowlist does not grant
+// authority over shared links.
 const ADMIN_ISSUERS=['accounts.google.com','https://accounts.google.com'];
 const GOOGLE_KEYS='https://www.googleapis.com/oauth2/v3/certs';
 function googleKeys_(){
@@ -77,17 +77,30 @@ function googleKeys_(){
  cache?.put(id,JSON.stringify(keys),300);
  return keys;
 }
+function effectiveOwnerEmail_(){
+ // Both identities are for the execution account under USER_DEPLOYING.
+ // The Drive fallback uses the existing scope and needs no new consent.
+ let email;
+ try{email=Session.getEffectiveUser().getEmail();}catch(_){}
+ if(!email)email=DriveApp.getRootFolder()?.getOwner()?.getEmail();
+ return typeof email==='string'&&email?email.trim().toLowerCase():null;
+}
 function adminGoogleExpiry_(p,credential){
- const aud=p.getProperty('GOOGLE_CLIENT_ID'),owner=p.getProperty('MAGIC_ADMIN_GOOGLE_SUB');
- if(!aud||!owner||typeof credential!=='string'||credential.length>12000)return 0;
+ const aud=p.getProperty('GOOGLE_CLIENT_ID');
+ if(!aud||typeof credential!=='string'||credential.length>12000)return 0;
  const parts=credential.split('.');
  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)))return 0;
  let header,claims;
  try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return 0;}
- if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||claims.sub!==owner||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
+ if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
+ if(claims.email_verified!==true||typeof claims.email!=='string')return 0;
+ const email=claims.email.toLowerCase();
+ // Google is authoritative for Gmail or a Google Workspace account, not an
+ // arbitrary external address previously verified in a Google account.
+ if(!email.endsWith('@gmail.com')&&!(typeof claims.hd==='string'&&claims.hd))return 0;
  const key=googleKeys_().find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
  if(!key)return 0;
- try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])?claims.exp:0;}catch(_){return 0;}
+ try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])&&email===effectiveOwnerEmail_()?claims.exp:0;}catch(_){return 0;}
 }
 function auth_(p,id,body){
  const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
