@@ -8,8 +8,8 @@ const token='history-view-token'.repeat(3);
 const board=t=>({schema:1,demo:true,orientation:'portrait',objects:[{id:'t',type:'text',x:10,y:10,w:100,h:20,text:t}]});
 function fixture(opts={}){
  const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,...opts.values};
- const props={getProperty:k=>values[k],setProperties:o=>Object.assign(values,o)};
- const files=new Map();let allocated=0,folders=0,releases=0;
+ const props={getProperty:k=>values[k],setProperties:o=>{if(opts.failIndex&&o.whiteboard_history_index)throw Error('failed index write');return Object.assign(values,o);}};
+ const files=new Map();let allocated=0,folders=0,releases=0;let held=false;
  const owner={getEmail:()=> 'owner@example.invalid'};
  function privateResource(extra={}){return {isTrashed:()=>!!extra.trashed,getSharingAccess:()=>extra.shared?'ANYONE':'PRIVATE',getViewers:()=>extra.viewers?[{getEmail:()=> 'other@example.invalid'}]:[],getEditors:()=>extra.editors?[{getEmail:()=> 'other@example.invalid'}]:[],getOwner:()=>owner,...extra};}
  const folder=privateResource({getId:()=> 'folder',createFile:(name,raw,mime)=>{
@@ -17,7 +17,7 @@ function fixture(opts={}){
   const id='file-'+(++allocated),file=privateResource({getId:()=>id,raw,name,trashed:false,getBlob:()=>({getDataAsString:()=>file.raw}),isTrashed:()=>file.trashed,setTrashed:v=>{if(opts.trashFailure)throw Error('trash');file.trashed=v;}});
   files.set(id,file);return file;
  }});
- const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>false,releaseLock:()=>{releases++;}})}});
+ const context=vm.createContext({...(opts.Date?{Date:opts.Date}:{}),ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>{let owned=false;return {tryLock:()=>{if(opts.busy||held)return false;held=owned=true;return true;},hasLock:()=>owned,releaseLock:()=>{assert.equal(owned,true);held=owned=false;releases++;}};}}});
  new vm.Script(source,{filename:process.cwd()+'/Code.js'}).runInContext(context);
  const post=(action,payload={},t=token)=>context.doPost({postData:{contents:JSON.stringify({action,token:t,...payload})}});
  return {post,files,folder,values,allocated:()=>allocated,folders:()=>folders,releases:()=>releases};
@@ -37,6 +37,39 @@ test('authenticated history round trip, no current board changes, stable duplica
  assert.equal(s.post('history_put',{rev:'20',board:{...board('x'),demo:false}}).error,'invalid request');
  assert.equal(fixture({busy:true}).post('history_put',{rev:'20',board:board('x')}).error,'busy');
 });
+test('staging CIT fixture A → B → A: current revision advances, archive URL and position do not',()=>{
+ let now=1800000000000;
+ const magic='synthetic-magic-token'.repeat(2);
+ const s=fixture({Date:class extends Date{static now(){return now;}},values:{MAGIC_TOKEN:magic}});
+ const shape=(id,type,x,y,w,h,color,text='')=>({id,type,x,y,w,h,color,text});
+ const demo=(title,revision)=>({schema:1,demo:true,objects:[
+  shape('bg','rect',0,0,1200,675,'#ffffff'),
+  shape('box','rect',60,60,1080,220,'#f4f4f4'),
+  shape('title','text',90,100,1000,40,'#111111',title),
+  shape('sub','text',90,170,1000,24,'#bf0000',`staging only / run 1800000000000 / revision ${revision}`),
+ ]});
+ const a=demo('CIT staging board',1),b=demo('CIT staging board updated',2),seed=demo('synthetic original',0);
+ s.values.board_meta=JSON.stringify({rev:String(now),chunks:1});
+ s.values.board_chunk_0=JSON.stringify(seed);
+ const saveAndArchive=(input)=>{
+  now+=5000;
+  const {rev}=s.post(undefined,{key:magic,board:input});
+  assert.equal(rev,String(now));
+  assert.deepEqual(s.post('read',{token:magic}),{ok:true,rev,board:input});
+  const result=s.post('history_put',{rev,board:input});
+  assert.equal(result.ok,true);
+  return result.entry;
+ };
+ const first=saveAndArchive(a),second=saveAndArchive(b),again=saveAndArchive(a);
+ assert.deepEqual(again,first);
+ assert.equal(s.allocated(),2);
+ assert.deepEqual(s.post('history_list').entries,[second,first]);
+ assert.deepEqual(s.post('history_get',{id:first.id}).entry.board,a);
+ assert.deepEqual(s.post('history_get',{id:second.id}).entry.board,b);
+ assert.equal(s.post(undefined,{key:magic,board:seed}).ok,true);
+ assert.deepEqual(s.post('read',{token:magic}).board,seed);
+});
+
 test('retention is deterministic by revision and id, older upload is not stored, obsolete app files are trashed',()=>{
  const s=fixture();let first;for(let i=1;i<=20;i++){const r=s.post('history_put',{rev:String(i),board:board('b'+i)});if(i===1)first=r.entry.id;}
  const last=s.post('history_put',{rev:'21',board:board('b21')});assert.equal(last.retained,true);
@@ -134,4 +167,120 @@ test('insert auth branches and flag upgrade on existing entry',()=>{
  const up=t.post('history_put',{rev:'10',board:board('up'),inserted:true});
  assert.equal(up.entry.inserted,true);
  assert.equal(t.post('history_put',{rev:'10',board:board('up')}).entry.inserted,true);
+});
+
+
+test('update preserves legacy URL, order and insert flag; verifies new content and stale writers',()=>{
+ const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40),HISTORY_UPDATE_ENABLED:'true'}});
+ const b=s.post('insert_history',{board:board('old')}).entry;
+ const a=s.post('history_put',{rev:'10',board:board('earlier')}).entry;
+ const params={id:b.id,expectedContentId:b.id,board:board('new')};
+ for(const key of ['w'.repeat(40),'m'.repeat(40)])assert.equal(s.post('history_update',{...params,key},'wrong').error,'forbidden');
+ assert.equal(s.post('history_update',{...params,id:'bad'}).error,'invalid id');
+ assert.equal(s.post('history_update',{...params,expectedContentId:'bad'}).error,'invalid content id');
+ assert.equal(s.post('history_update',{...params,id:'0'.repeat(64)}).error,'not found');
+ assert.equal(s.post('history_update',{...params,board:{}}).error,'invalid request');
+ assert.equal(s.post('history_get',{id:b.id,edit:true}).editable,true);
+ assert.equal(s.post('history_get',{id:b.id}).editable,undefined);
+ assert.deepEqual(s.post('history_update',{...params,board:board('old')}).entry,b);
+ const updated=s.post('history_update',params).entry;
+ assert.equal(updated.id,b.id);assert.equal(updated.rev,b.rev);assert.equal(updated.inserted,b.inserted);assert.notEqual(updated.contentId,b.id);
+ assert.equal(s.files.get('file-1').trashed,true);assert.equal(s.values.board_meta,undefined);
+ assert.deepEqual(s.post('history_list').entries,[updated,a]);
+ const fetched=s.post('history_get',{id:b.id}).entry;
+ assert.equal(fetched.board.objects[0].text,'new');assert.equal(fetched.contentId,updated.contentId);
+ assert.deepEqual(s.post('history_update',params).entry,updated);assert.equal(s.allocated(),3);
+ assert.equal(s.post('history_update',{...params,board:board('conflict')}).error,'history conflict');
+ assert.equal(s.post('history_put',{rev:'1',board:board('old')}).entry.rev,b.rev);
+ assert.equal(s.post('insert_history',{board:board('old')}).error,'history id already in use');
+ const reverted=s.post('history_update',{...params,expectedContentId:updated.contentId,board:board('old')}).entry;
+ assert.equal(reverted.contentId,b.id);assert.equal(reverted.rev,b.rev);
+ assert.equal(s.post('history_delete',{id:b.id}).deleted,true);
+ assert.equal(s.post('history_update',params).error,'not found');
+ assert.equal(s.post('history_put',{rev:'10',board:board('old')}).deleted,true);
+});
+
+test('update rejects a nonprivate or corrupt snapshot and a failed index change preserves the last version',()=>{
+ const o={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
+ const params={id:a.id,expectedContentId:a.id,board:board('update')};
+ const f=s.files.get('file-1'),original=f.raw;
+ f.raw=JSON.stringify(board('broken'));assert.equal(s.post('history_update',params).error,'invalid snapshot');
+ f.raw=original;f.getSharingAccess=()=> 'ANYONE';assert.equal(s.post('history_update',params).error,'not found');
+ f.getSharingAccess=()=> 'PRIVATE';o.failIndex=true;
+ assert.equal(s.post('history_update',params).ok,false);assert.equal(s.files.get('file-2').trashed,true);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'old');
+ o.trashFailure=true;assert.equal(s.post('history_update',params).ok,false);
+ o.failIndex=false;assert.equal(s.post('history_update',params).ok,true);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'update');
+ assert.equal(fixture({busy:true}).post('history_update',params).error,'busy');
+});
+
+
+test('ordinary history read does not hold or wait for the writer lock, including when the gate is off',()=>{
+ const opts={},s=fixture(opts),{id}=s.post('history_put',{rev:'10',board:board('before')}).entry;
+ const releases=s.releases();opts.busy=true;
+ const r=s.post('history_get',{id,edit:true});assert.equal(r.ok,true);assert.equal(r.editable,undefined);
+ assert.equal(r.entry.board.objects[0].text,'before');assert.equal(s.releases(),releases);
+ assert.equal(s.post('history_delete',{id}).error,'busy');
+ assert.equal(s.post('history_update',{id,expectedContentId:id,board:board('try')}).error,'busy');
+ assert.equal(s.post('history_get',{id}).ok,true);
+});
+
+test('a swap during Drive read returns only the newly verified pointer, even if the old Drive read throws',()=>{
+ for(const loseOldFile of [false,true]){
+  const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}}),before=s.post('history_put',{rev:'10',board:board('before')}).entry;
+  const old=s.files.get('file-1'),getBlob=old.getBlob;
+  let after;
+  old.getBlob=()=>{
+   old.getBlob=getBlob;
+   after=s.post('history_update',{id:before.id,expectedContentId:before.id,board:board('after')});
+   assert.equal(after.ok,true);assert.equal(old.trashed,true);
+   if(loseOldFile)throw Error('old file unavailable');
+   return getBlob();
+  };
+  const r=s.post('history_get',{id:before.id,edit:true});
+  const expected=board('after');expected.objects[0].color='#214267';
+  assert.deepEqual(r,{ok:true,editable:true,entry:{...after.entry,board:expected}});
+  assert.equal(r.entry.rev,before.rev);assert.equal(r.entry.id,before.id);
+ }
+});
+
+test('deleted history is not returned from an in-flight Drive read; unstable pointers fail closed',()=>{
+ const removed=fixture(),{id}=removed.post('history_put',{rev:'10',board:board('remove')}).entry;
+ const old=removed.files.get('file-1'),read=old.getBlob;
+ old.getBlob=()=>{assert.equal(removed.post('history_delete',{id}).deleted,true);return read();};
+ assert.deepEqual(removed.post('history_get',{id}),{ok:false,error:'not found'});
+ const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}}),first=s.post('history_put',{rev:'10',board:board('before')}).entry;
+ function swapOnRead(fileId,expected,newTitle,onUpdated){
+  const file=s.files.get(fileId),getBlob=file.getBlob;
+  file.getBlob=()=>{
+   file.getBlob=getBlob;
+   const swapped=s.post('history_update',{id:first.id,expectedContentId:expected,board:board(newTitle)});
+   assert.equal(swapped.ok,true);
+   onUpdated?.(swapped.entry.contentId);
+   return getBlob();
+  };
+ }
+ swapOnRead('file-1',first.id,'middle',middle=>swapOnRead('file-2',middle,'latest'));
+ assert.deepEqual(s.post('history_get',{id:first.id}),{ok:false,error:'busy'});
+ assert.equal(s.post('history_get',{id:first.id}).entry.board.objects[0].text,'latest');
+ s.files.get('file-3').getBlob=()=>{throw Error('stable corrupt Drive object');};
+ assert.deepEqual(s.post('history_get',{id:first.id}),{ok:false,error:'invalid request'});
+});
+
+test('history edit is off by default and disabling it never hides saved edits',()=>{
+ const s=fixture(),a=s.post('history_put',{rev:'1',board:board('original')}).entry;
+ const params={id:a.id,expectedContentId:a.id,board:board('edited')};
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
+ assert.equal(s.post('history_update',params).error,'history update disabled');
+ assert.equal(s.allocated(),1);
+ s.values.HISTORY_UPDATE_ENABLED='true';
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,true);
+ const after=s.post('history_update',params).entry;
+ delete s.values.HISTORY_UPDATE_ENABLED;
+ assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
+ assert.equal(s.post('history_get',{id:a.id}).entry.contentId,after.contentId);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'edited');
+ assert.equal(s.post('history_update',{...params,expectedContentId:after.contentId,board:board('must not save')}).error,'history update disabled');
+ assert.equal(s.allocated(),2);
 });
