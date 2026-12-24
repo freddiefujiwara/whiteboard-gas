@@ -22,7 +22,7 @@ function create(extra={},opts={}){
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch,HtmlService:{XFrameOptionsMode:{ALLOWALL:'allowall'},createHtmlOutput:html=>({html,title:null,xframe:null,setTitle(t){this.title=t;return this;},setXFrameOptionsMode(m){this.xframe=m;return this;}})},ScriptApp:{getService:()=>({getUrl:()=>opts.serviceUrl===undefined?'https://script.google.com/macros/s/fixture/exec':opts.serviceUrl})}};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  context.Date=class extends Date{static now(){return now??Date.now();}};
  const c=vm.createContext(context);
@@ -102,7 +102,7 @@ test('missing chunk is treated as empty when loading from properties',()=>{
 });
 const authInfo={aud:'client-id',email:'owner@example.invalid',email_verified:'true'};
 function authCreate(info=authInfo,code=200,extra={}){
- return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'other@example.invalid, owner@example.invalid',...extra},
+ return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com, owner@example.invalid',...extra},
   {fetch:()=>({getResponseCode:()=>code,getContentText:()=>JSON.stringify(info)})});
 }
 test('auth returns endpoint for an allowed verified account',()=>{
@@ -286,7 +286,7 @@ test('view and magic login only return the viewing session; retired admin proof 
  assert.equal(magic.ok,true);assert.equal(magic.adminToken,undefined);
  for(const proof of ['legacy-admin-token',ok.viewToken,magic.viewToken])assert.equal(s.post({action:'magic_admin_status',adminToken:proof}).error,'forbidden');
 });
-test('admin verification requires valid Google identity claims, deployer email and an unexpired verified ID token',()=>{
+test('admin verification requires valid Google identity claims, an allowlisted email and an unexpired verified ID token',()=>{
  const s=authCreate(),action='magic_admin_status';
  const jwt=credential();
  for(const cred of [undefined,{},'x'.repeat(12001),'bad','a.b.c',credential({}, {alg:'not-rs256'}),credential({}, {kid:4}),credential({aud:'other'}),credential({email:'other@gmail.com'}),credential({iss:'other'}),credential({exp:null}),credential({exp:60}),credential({}, {kid:'unknown'}),jwt.slice(0,jwt.lastIndexOf('.')+1)+'AA']){
@@ -308,29 +308,50 @@ test('admin verification requires valid Google identity claims, deployer email a
  assert.equal(falseVerifier.post({action,credential:jwt}).error,'forbidden');
  const unavailable=create({GOOGLE_CLIENT_ID:'client-id'},{jwks:()=>({getResponseCode:()=>503})});
  assert.equal(unavailable.post({action,credential:jwt}).error,'google auth unavailable');
- const uncached=create({GOOGLE_CLIENT_ID:'client-id'},{noCache:true});
+ const uncached=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},{noCache:true});
  assert.equal(uncached.post({action,credential:jwt}).ok,true);
 });
 
-test('owner resolution needs no settings, uses only the execution identity and fails closed',()=>{
- const setup={GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'other@gmail.com'};
+test('key management uses the same allowlist as viewing and posting, with no deployer-only rule',()=>{
  const action='magic_admin_status',proof=credential(), check=(s,cred=proof)=>s.post({action,credential:cred});
- assert.equal(check(create(setup,{sessionEmail:()=>''})).ok,true);
- assert.equal(check(create(setup,{sessionEmail:()=>{throw Error('scope');}})).ok,true);
- for(const root of [null,{getOwner:()=>null},{getOwner:()=>({getEmail:()=>null})}, {getOwner:()=>({getEmail:()=>{throw Error('unavailable');}})}])
-  assert.equal(check(create(setup,{sessionEmail:()=>'',root})).error,'forbidden');
- const s=create(setup);
- for(const claims of [{email:null},{email_verified:false},{email_verified:'true'},{email:'owner@example.invalid'},{email:'owner@example.invalid',hd:42},{email:'owner@example.invalid',hd:''},{email:'other@gmail.com'}])
+ // Personal account on the allowlist can manage even when it is not the deployer.
+ assert.equal(check(create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},{sessionEmail:()=>'deployer@example.invalid'})).ok,true);
+ // Company account on the allowlist can manage the same way.
+ const company=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com, Owner@Example.Invalid'});
+ assert.equal(check(company,credential({email:'OWNER@example.invalid',hd:'example.invalid'})).ok,true);
+ // The deployer alone, without an allowlist entry, cannot manage.
+ assert.equal(check(create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'someone@example.invalid'})).error,'forbidden');
+ assert.equal(check(create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:''})).error,'forbidden');
+ const s=authCreate();
+ for(const claims of [{email:null},{email_verified:false},{email_verified:'true'},{email:'stranger@example.invalid'},{email:'other@gmail.com'}])
   assert.equal(check(s,credential(claims)).error,'forbidden');
- const workspace=create(setup,{sessionEmail:()=> 'Owner@example.invalid'});
- assert.equal(check(workspace,credential({email:'OWNER@example.invalid',hd:'example.invalid'})).ok,true);
+ // A company login session carries canManage, so the key screen opens seamlessly.
+ const session=company.post({action:'auth',sessionVersion:1,credential:credential({email:'owner@example.invalid',hd:'example.invalid'})});
+ assert.equal(session.ok,true);assert.equal(session.canManage,true);
+ assert.equal(company.post({action,sessionToken:session.sessionToken}).ok,true);
+});
+test('the key screen is served from GAS with the shared header and no secrets',()=>{
+ const s=authCreate();
+ const page=s.getRaw({parameter:{page:'magic'}});
+ assert.equal(page.title,'ホワイトボード マジックリンク管理');assert.equal(page.xframe,'allowall');
+ assert.match(page.html,/height:42px/);assert.match(page.html,/aria-current="page"[^>]*>鍵</);
+ assert.match(page.html,/href="https:\/\/freddiefujiwara\.com\/whiteboard\/">表示</);
+ assert.match(page.html,/href="https:\/\/freddiefujiwara\.com\/whiteboard\/post\/">投稿</);
+ assert.match(page.html,/magic_admin_status/);assert.match(page.html,/session/);
+ assert.ok(!page.html.includes(s.store.MAGIC_TOKEN)&&!page.html.includes('owner@gmail.com')&&!page.html.includes('owner@example.invalid'));
+ const custom=create({BOARD_PAGE_URL:'https://example.invalid/board/'},{serviceUrl:''});
+ assert.match(custom.getRaw({parameter:{page:'magic'}}).html,/href="https:\/\/example\.invalid\/board\/">表示</);
+ const invalid=create({BOARD_PAGE_URL:'javascript:alert(1)'});
+ assert.match(invalid.getRaw({parameter:{page:'magic'}}).html,/freddiefujiwara\.com\/whiteboard\/">表示</);
+ // Serving the page does not weaken the login gate for board data.
+ assert.equal(create({REQUIRE_LOGIN:'true'}).get().error,'login required');
 });
 
 const login=p=>({action:'auth',sessionVersion:1,credential:p});
 const keyStatus=sessionToken=>({action:'magic_admin_status',sessionToken});
 const signOut=sessionToken=>({action:'logout_session',sessionToken});
 const stateKey='whiteboard_login_sessions_v1';
-test('one Google login starts a fixed 30-day owner session; only its hash is persisted',()=>{
+test('one Google login starts a fixed 30-day allowlisted session; only its hash is persisted',()=>{
  const s=authCreate(),before=Date.now(),jwt=credential();
  const out=s.post(login(jwt));
  assert.equal(out.ok,true);assert.equal(out.canManage,true);assert.match(out.sessionToken,/^[a-f0-9]{64}$/);
@@ -345,11 +366,11 @@ test('one Google login starts a fixed 30-day owner session; only its hash is per
  s.setNow(out.expiresAt);
  assert.equal(s.post(keyStatus(out.sessionToken)).error,'forbidden');
 });
-test('viewer, guest, wrong endpoint store, and legacy view tokens never grant owner permission',()=>{
+test('magic guests, wrong endpoint store, and legacy view tokens never grant key permission',()=>{
  const s=authCreate();
- const viewer=s.post(login(credential({email:'owner@example.invalid'})));assert.equal(viewer.ok,true);assert.equal(viewer.canManage,false);
+ const company=s.post(login(credential({email:'owner@example.invalid',hd:'example.invalid'})));assert.equal(company.ok,true);assert.equal(company.canManage,true);
+ assert.equal(s.post(keyStatus(company.sessionToken)).ok,true);
  const guest=s.post({action:'magic',token:s.store.MAGIC_TOKEN});assert.equal(guest.sessionToken,undefined);
- assert.equal(s.post(keyStatus(viewer.sessionToken)).error,'forbidden');
  assert.equal(s.post(keyStatus(guest.viewToken)).error,'forbidden');
  assert.equal(s.post({...login(credential({email:'unknown@gmail.com'})),canManage:true}).error,'forbidden');
  assert.equal(s.post({...login('not-a-google-proof'),canManage:true}).error,'forbidden');
@@ -367,6 +388,6 @@ test('revocation is idempotent, owner operations honor the session, and store ca
  assert.equal(s.post(login(credential())).error,'too many sessions');
  s.store[stateKey]=JSON.stringify([{hash:'x',expiresAt:1,canManage:true}]);
  assert.equal(s.post(login(credential())).ok,true);assert.equal(JSON.parse(s.store[stateKey]).length,1);
- const busy=create({GOOGLE_CLIENT_ID:'client-id'},{busy:true});
+ const busy=create({GOOGLE_CLIENT_ID:"client-id",OWNER_EMAILS:"owner@gmail.com"},{busy:true});
  assert.equal(busy.post(login(credential())).error,'busy');assert.equal(busy.post(signOut('a'.repeat(64))).error,'busy');
 });
