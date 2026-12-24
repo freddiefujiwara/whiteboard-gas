@@ -142,30 +142,6 @@ function magic_(p,id,body){
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 function doGet(e) {
- // Temporary staging-only runtime check. These are availability booleans;
- // no account fields, credentials, or board data are returned.
- if(e?.parameter?.diagnostic==='owner-resolution-check'){
-  const safely=f=>{try{return !!f();}catch(_){return false;}};
-  const probe=url=>{
-   try{return String(UrlFetchApp.fetch(url,{muteHttpExceptions:true}).getResponseCode());}
-   catch(error){const message=String(error?.message??error);return /permission|authoriz|scope/i.test(message)?'denied':/quota|limit|invoked too many/i.test(message)?'quota':'other';}
-  };
-  const expected=PropertiesService.getScriptProperties().getProperty('OWNER_EMAIL')?.trim().toLowerCase();
-  return json_({
-   session:safely(()=>Session.getEffectiveUser().getEmail()),
-   drive:safely(()=>DriveApp.getRootFolder()?.getOwner()?.getEmail()),
-   resolved:safely(effectiveOwnerEmail_),
-   expectedMatch:safely(()=>expected&&effectiveOwnerEmail_()===expected),
-   googleKeys:safely(()=>Array.isArray(googleKeys_())&&googleKeys_().some(k=>k.kty==='RSA'&&k.alg==='RS256'&&k.use==='sig')),
-   direct200:safely(()=>UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true}).getResponseCode()===200),
-   directShape:safely(()=>Array.isArray(JSON.parse(UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true}).getContentText()).keys)),
-   cached:safely(()=>cache_()&&cache_().get('google:openid:certs')),
-   driveCache:safely(()=>cache_()&&cache_().get('board:current')),
-   otherGoogleHost:safely(()=>UrlFetchApp.fetch('https://accounts.google.com/.well-known/openid-configuration',{muteHttpExceptions:true}).getResponseCode()===200),
-   jwksProbe:probe(GOOGLE_KEYS),
-   alternateProbe:probe('https://oauth2.googleapis.com/tokeninfo'),
-  });
- }
  try {
   const {p,id}=config_();
   if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});
