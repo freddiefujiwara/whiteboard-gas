@@ -373,6 +373,25 @@ function historySnapshot_(entry){
  if(historyId_(board)!==(entry.contentId??entry.id))return {ok:false,error:'invalid snapshot'};
  return {ok:true,entry:{...historyMeta_(entry),board}};
 }
+// A read can overlap a Drive swap without holding the writers' script lock.
+// Re-read only this entry after I/O; a changed reference gets one fresh attempt.
+function historyCurrentEntry_(p,id){
+ const entry=historyIndex_(p).find(e=>e.id===id);
+ return historyDeleted_(p,id)?undefined:entry;
+}
+function historyRead_(p,body){
+ for(let attempt=0;attempt<2;attempt++){
+  const entry=historyCurrentEntry_(p,body.id);
+  if(!entry)return json_({ok:false,error:'not found'});
+  let snapshot;
+  try{snapshot=historySnapshot_(entry);}catch(_){snapshot={ok:false,error:'invalid request'};}
+  const current=historyCurrentEntry_(p,body.id);
+  if(!current)return json_({ok:false,error:'not found'});
+  if(JSON.stringify(current)!==JSON.stringify(entry))continue;
+  return json_(snapshot.ok&&body.edit===true&&historyUpdateEnabled_(p)?{...snapshot,editable:true}:snapshot);
+ }
+ return json_({ok:false,error:'busy'});
+}
 function historyPrivate_(resource){
  if(resource.isTrashed()||resource.getSharingAccess()!==DriveApp.Access.PRIVATE)return false;
  const owner=resource.getOwner().getEmail();
@@ -413,21 +432,22 @@ function history_(p,body){
    return json_({ok:true,deleted:true});
   }finally{lock.releaseLock();}
  }
- if(body.action==='history_get'||body.action==='history_update'){
-  const updating=body.action==='history_update';
+ if(body.action==='history_get'){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  if(updating&&!validHistoryId_(body.expectedContentId))return json_({ok:false,error:'invalid content id'});
-  const board=updating?validate_(body.board):null;
+  return historyRead_(p,body);
+ }
+ if(body.action==='history_update'){
+  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
+  if(!validHistoryId_(body.expectedContentId))return json_({ok:false,error:'invalid content id'});
+  const board=validate_(body.board);
   const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   try{
-   const enabled=historyUpdateEnabled_(p);
-   if(updating&&!enabled)return json_({ok:false,error:'history update disabled'});
+   if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
    if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    if(!entry)return json_({ok:false,error:'not found'});
    const snapshot=historySnapshot_(entry);
    if(!snapshot.ok)return json_(snapshot);
-   if(!updating)return json_(body.edit===true&&enabled?{...snapshot,editable:true}:snapshot);
    const contentId=historyId_(board),current=entry.contentId??entry.id;
    // Identical retry is safe even if a previous response was lost.
    if(contentId===current)return json_({ok:true,entry:historyMeta_(entry)});
