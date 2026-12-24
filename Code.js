@@ -55,15 +55,45 @@ function cache_(){try{return CacheService.getScriptCache();}catch(_){return null
 
 // Google login gate: verify an ID token, then hand out the realtime
 // endpoint and view token. Nothing private is in the public frontend.
-function auth_(p,id,body){
+function ownerCredential_(p,credential){
  const clientId=p.getProperty('GOOGLE_CLIENT_ID'), owners=(p.getProperty('OWNER_EMAILS')||p.getProperty('OWNER_EMAIL')||'').split(',').map(x=>x.trim()).filter(Boolean);
- const endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
- if(!clientId||!owners.length||!endpoint||!viewToken||typeof body.credential!=='string')return json_({ok:false,error:'forbidden'});
- const res=UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token='+encodeURIComponent(body.credential),{muteHttpExceptions:true});
- if(res.getResponseCode()!==200)return json_({ok:false,error:'forbidden'});
+ if(!clientId||!owners.length||typeof credential!=='string'||!credential)return false;
+ const res=UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token='+encodeURIComponent(credential),{muteHttpExceptions:true});
+ if(res.getResponseCode()!==200)return false;
  const info=JSON.parse(res.getContentText());
- if(info.aud!==clientId||!owners.includes(info.email)||info.email_verified!=='true')return json_({ok:false,error:'forbidden'});
+ return info.aud===clientId&&owners.includes(info.email)&&info.email_verified==='true';
+}
+function auth_(p,id,body){
+ const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
+ if(!endpoint||!viewToken||!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
+}
+
+// Administration is deliberately NOT authorized by MAGIC_TOKEN or VIEW_TOKEN.
+// A verified owner Google ID token is checked on every operation. Revocation
+// disables future link exchanges and legacy magic writes, not issued VIEW_TOKENs.
+function magicAdmin_(p,body){
+ if(!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
+ const current=()=>p.getProperty('MAGIC_TOKEN')||'';
+ const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null});};
+ if(body.action==='magic_admin_status')return state();
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+ try{
+  const old=current(),active=old.length>=32;
+  if(body.expectedToken!==(active?old:null))return json_({ok:false,error:'conflict'});
+  if(body.action==='magic_admin_revoke'){
+   if(active)p.deleteProperty('MAGIC_TOKEN');
+   return state();
+  }
+  if(body.action==='magic_admin_issue'&&active)return json_({ok:false,error:'conflict'});
+  if(body.action==='magic_admin_rotate'&&!active)return json_({ok:false,error:'conflict'});
+  // 32 random bytes, generated using Web Crypto by the authenticated admin UI.
+  const token=body.newToken;
+  if(typeof token!=='string'||!/^[a-f0-9]{64}$/.test(token)||token===old)return json_({ok:false,error:'invalid token'});
+  p.setProperties({MAGIC_TOKEN:token});
+  return state();
+ }finally{lock.releaseLock();}
 }
 
 function magic_(p,id,body){
@@ -86,6 +116,7 @@ function doPost(e) {
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
   if(body?.action==='magic')return magic_(p,id,body);
+  if(['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke'].includes(body?.action))return magicAdmin_(p,body);
   if(body?.action==='read'){const m=p.getProperty('MAGIC_TOKEN');if(!m||body.token!==m)return json_({ok:false,error:'forbidden'});const cur=loadBoard_(p,id);return json_({ok:true,rev:cur.rev,board:cur.board});}
   if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}
   if(body?.action==='read_view'){
