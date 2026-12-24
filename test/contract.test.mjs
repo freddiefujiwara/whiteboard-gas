@@ -324,8 +324,9 @@ test('owner resolution needs no settings, uses only the execution identity and f
 test('temporary staging owner diagnostic exposes only app readiness booleans',()=>{
  const s=create({OWNER_EMAIL:adminEmail});
  const got=s.getRaw({parameter:{diagnostic:'owner-resolution-check'}});
- assert.deepEqual(got,{session:true,drive:true,resolved:true,expectedMatch:true,googleKeys:true});
+ assert.deepEqual(got,{session:true,drive:true,resolved:true,expectedMatch:true,googleKeys:true,direct200:true,directShape:true,cached:true,driveCache:false,otherGoogleHost:true});
  assert.equal(s.reads(),0);
+ assert.equal(create({OWNER_EMAIL:adminEmail},{noCache:true}).getRaw({parameter:{diagnostic:'owner-resolution-check'}}).cached,false);
  const fail=create({OWNER_EMAIL:adminEmail},{sessionEmail:()=>{throw Error('scope');},root:null,jwks:()=>({getResponseCode:()=>503})});
- assert.deepEqual(fail.getRaw({parameter:{diagnostic:'owner-resolution-check'}}),{session:false,drive:false,resolved:false,expectedMatch:false,googleKeys:false});
+ assert.deepEqual(fail.getRaw({parameter:{diagnostic:'owner-resolution-check'}}),{session:false,drive:false,resolved:false,expectedMatch:false,googleKeys:false,direct200:false,directShape:false,cached:false,driveCache:false,otherGoogleHost:true});
 });

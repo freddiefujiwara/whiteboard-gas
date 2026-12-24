@@ -153,6 +153,11 @@ function doGet(e) {
    resolved:safely(effectiveOwnerEmail_),
    expectedMatch:safely(()=>expected&&effectiveOwnerEmail_()===expected),
    googleKeys:safely(()=>Array.isArray(googleKeys_())&&googleKeys_().some(k=>k.kty==='RSA'&&k.alg==='RS256'&&k.use==='sig')),
+   direct200:safely(()=>UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true}).getResponseCode()===200),
+   directShape:safely(()=>Array.isArray(JSON.parse(UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true}).getContentText()).keys)),
+   cached:safely(()=>cache_()&&cache_().get('google:openid:certs')),
+   driveCache:safely(()=>cache_()&&cache_().get('board:current')),
+   otherGoogleHost:safely(()=>UrlFetchApp.fetch('https://accounts.google.com/.well-known/openid-configuration',{muteHttpExceptions:true}).getResponseCode()===200),
   });
  }
  try {
