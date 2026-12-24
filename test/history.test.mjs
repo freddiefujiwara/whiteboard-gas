@@ -8,7 +8,7 @@ const token='history-view-token'.repeat(3);
 const board=t=>({schema:1,demo:true,orientation:'portrait',objects:[{id:'t',type:'text',x:10,y:10,w:100,h:20,text:t}]});
 function fixture(opts={}){
  const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,...opts.values};
- const props={getProperty:k=>values[k],setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperties:o=>{if(opts.failIndex&&o.whiteboard_history_index)throw Error('failed index write');return Object.assign(values,o);}};
  const files=new Map();let allocated=0,folders=0,releases=0;
  const owner={getEmail:()=> 'owner@example.invalid'};
  function privateResource(extra={}){return {isTrashed:()=>!!extra.trashed,getSharingAccess:()=>extra.shared?'ANYONE':'PRIVATE',getViewers:()=>extra.viewers?[{getEmail:()=> 'other@example.invalid'}]:[],getEditors:()=>extra.editors?[{getEmail:()=> 'other@example.invalid'}]:[],getOwner:()=>owner,...extra};}
@@ -134,4 +134,51 @@ test('insert auth branches and flag upgrade on existing entry',()=>{
  const up=t.post('history_put',{rev:'10',board:board('up'),inserted:true});
  assert.equal(up.entry.inserted,true);
  assert.equal(t.post('history_put',{rev:'10',board:board('up')}).entry.inserted,true);
+});
+
+
+test('update preserves legacy URL, order and insert flag; verifies new content and stale writers',()=>{
+ const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}});
+ const b=s.post('insert_history',{board:board('old')}).entry;
+ const a=s.post('history_put',{rev:'10',board:board('earlier')}).entry;
+ const params={id:b.id,expectedContentId:b.id,board:board('new')};
+ for(const key of ['w'.repeat(40),'m'.repeat(40)])assert.equal(s.post('history_update',{...params,key},'wrong').error,'forbidden');
+ assert.equal(s.post('history_update',{...params,id:'bad'}).error,'invalid id');
+ assert.equal(s.post('history_update',{...params,expectedContentId:'bad'}).error,'invalid content id');
+ assert.equal(s.post('history_update',{...params,id:'0'.repeat(64)}).error,'not found');
+ assert.equal(s.post('history_update',{...params,board:{}}).error,'invalid request');
+ assert.equal(s.post('history_get',{id:b.id,edit:true}).editable,true);
+ assert.equal(s.post('history_get',{id:b.id}).editable,undefined);
+ assert.deepEqual(s.post('history_update',{...params,board:board('old')}).entry,b);
+ const updated=s.post('history_update',params).entry;
+ assert.equal(updated.id,b.id);assert.equal(updated.rev,b.rev);assert.equal(updated.inserted,b.inserted);assert.notEqual(updated.contentId,b.id);
+ assert.equal(s.files.get('file-1').trashed,true);assert.equal(s.values.board_meta,undefined);
+ assert.deepEqual(s.post('history_list').entries,[updated,a]);
+ const fetched=s.post('history_get',{id:b.id}).entry;
+ assert.equal(fetched.board.objects[0].text,'new');assert.equal(fetched.contentId,updated.contentId);
+ assert.deepEqual(s.post('history_update',params).entry,updated);assert.equal(s.allocated(),3);
+ assert.equal(s.post('history_update',{...params,board:board('conflict')}).error,'history conflict');
+ assert.equal(s.post('history_put',{rev:'1',board:board('old')}).entry.rev,b.rev);
+ assert.equal(s.post('insert_history',{board:board('old')}).error,'history id already in use');
+ const reverted=s.post('history_update',{...params,expectedContentId:updated.contentId,board:board('old')}).entry;
+ assert.equal(reverted.contentId,b.id);assert.equal(reverted.rev,b.rev);
+ assert.equal(s.post('history_delete',{id:b.id}).deleted,true);
+ assert.equal(s.post('history_update',params).error,'not found');
+ assert.equal(s.post('history_put',{rev:'10',board:board('old')}).deleted,true);
+});
+
+test('update rejects a nonprivate or corrupt snapshot and a failed index change preserves the last version',()=>{
+ const o={},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
+ const params={id:a.id,expectedContentId:a.id,board:board('update')};
+ const f=s.files.get('file-1'),original=f.raw;
+ f.raw=JSON.stringify(board('broken'));assert.equal(s.post('history_update',params).error,'invalid snapshot');
+ f.raw=original;f.getSharingAccess=()=> 'ANYONE';assert.equal(s.post('history_update',params).error,'not found');
+ f.getSharingAccess=()=> 'PRIVATE';o.failIndex=true;
+ assert.equal(s.post('history_update',params).ok,false);assert.equal(s.files.get('file-2').trashed,true);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'old');
+ o.trashFailure=true;assert.equal(s.post('history_update',params).ok,false);
+ o.failIndex=false;assert.equal(s.post('history_update',params).ok,true);
+ assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'update');
+ assert.equal(fixture({busy:true}).post('history_get',{id:a.id}).error,'busy');
+ assert.equal(fixture({busy:true}).post('history_update',params).error,'busy');
 });

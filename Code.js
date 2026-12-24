@@ -303,7 +303,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
-  if(['history_list','history_get','history_put','history_delete','insert_history'].includes(body?.action))return history_(p,body);
+  if(['history_list','history_get','history_put','history_delete','history_update','insert_history'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
@@ -364,7 +364,14 @@ function historyId_(board){
 }
 function historySort_(entries){return entries.sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id));}
 function historyIndex_(p){return JSON.parse(p.getProperty(HISTORY_INDEX_KEY_)||'[]');}
-function historyMeta_(e){return {id:e.id,rev:e.rev,...(e.inserted?{inserted:true}:{})};}
+function historyMeta_(e){return {id:e.id,rev:e.rev,...(e.inserted?{inserted:true}:{}),...(e.contentId?{contentId:e.contentId}:{})};}
+function historySnapshot_(entry){
+ const file=DriveApp.getFileById(entry.fileId);
+ if(!historyPrivate_(file))return {ok:false,error:'not found'};
+ const board=validate_(JSON.parse(file.getBlob().getDataAsString('UTF-8')));
+ if(historyId_(board)!==(entry.contentId??entry.id))return {ok:false,error:'invalid snapshot'};
+ return {ok:true,entry:{...historyMeta_(entry),board}};
+}
 function historyPrivate_(resource){
  if(resource.isTrashed()||resource.getSharingAccess()!==DriveApp.Access.PRIVATE)return false;
  const owner=resource.getOwner().getEmail();
@@ -405,16 +412,33 @@ function history_(p,body){
    return json_({ok:true,deleted:true});
   }finally{lock.releaseLock();}
  }
- if(body.action==='history_get'){
+ if(body.action==='history_get'||body.action==='history_update'){
+  const updating=body.action==='history_update';
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
-  const entry=historyIndex_(p).find(e=>e.id===body.id);
-  if(!entry)return json_({ok:false,error:'not found'});
-  const file=DriveApp.getFileById(entry.fileId);
-  if(!historyPrivate_(file))return json_({ok:false,error:'not found'});
-  const board=validate_(JSON.parse(file.getBlob().getDataAsString('UTF-8')));
-  if(historyId_(board)!==entry.id)return json_({ok:false,error:'invalid snapshot'});
-  return json_({ok:true,entry:{...historyMeta_(entry),board}});
+  if(updating&&!validHistoryId_(body.expectedContentId))return json_({ok:false,error:'invalid content id'});
+  const board=updating?validate_(body.board):null;
+  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+  try{
+   if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
+   const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
+   if(!entry)return json_({ok:false,error:'not found'});
+   const snapshot=historySnapshot_(entry);
+   if(!snapshot.ok)return json_(snapshot);
+   if(!updating)return json_(body.edit===true?{...snapshot,editable:true}:snapshot);
+   const contentId=historyId_(board),current=entry.contentId??entry.id;
+   // Identical retry is safe even if a previous response was lost.
+   if(contentId===current)return json_({ok:true,entry:historyMeta_(entry)});
+   if(body.expectedContentId!==current)return json_({ok:false,error:'history conflict'});
+   // Stage in the same private folder; swap the index before retiring the old file.
+   const file=historyFolder_(p).createFile(entry.id+'.json',JSON.stringify(board),'application/json');
+   const previousFile=entry.fileId;
+   try{
+    entry.fileId=file.getId();entry.contentId=contentId;
+    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(index)});
+   }catch(e){try{file.setTrashed(true);}catch(_){}throw e;}
+   try{DriveApp.getFileById(previousFile).setTrashed(true);}catch(_){}
+   return json_({ok:true,entry:historyMeta_(entry)});
+  }finally{lock.releaseLock();}
  }
  const inserting=body.action==='insert_history';
  if(!inserting&&(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0))return json_({ok:false,error:'invalid revision'});
@@ -426,6 +450,8 @@ function history_(p,body){
   const index=historyIndex_(p),found=index.find(e=>e.id===id);
   if(inserting)entry.rev=String(Math.max(Date.now(),...index.map(e=>Number(e.rev)+1)));
   if(found){
+   // A cached original must never move or overwrite an edited historical entry.
+   if(found.contentId)return inserting?json_({ok:false,error:'history id already in use'}):json_({ok:true,retained:true,entry:historyMeta_(found)});
    if(inserting){found.rev=entry.rev;found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});return json_({ok:true,retained:true,inserted:true,entry:historyMeta_(found)});}
    if(entry.inserted&&!found.inserted){found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
    // A restored version can have a later live revision. Keep the original
