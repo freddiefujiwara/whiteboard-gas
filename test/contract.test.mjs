@@ -22,7 +22,7 @@ function create(extra={},opts={}){
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const context={console:{info:opts.onEnroll??(()=>{})},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  const c=vm.createContext(context);
  new vm.Script(jwtLibrary,{filename:'JwtLibrary.js'}).runInContext(c);
@@ -306,4 +306,20 @@ test('admin verification requires valid Google identity claims, configured subje
  assert.equal(unavailable.post({action,credential:jwt}).error,'google auth unavailable');
  const uncached=create({GOOGLE_CLIENT_ID:'client-id',MAGIC_ADMIN_GOOGLE_SUB:adminSubject},{noCache:true});
  assert.equal(uncached.post({action,credential:jwt}).ok,true);
+});
+
+test('staging enrollment records only a verified subject without authorizing any operation',()=>{
+ const email='owner@example.invalid',sub='123456789012345678901',logs=[];
+ const s=create({GOOGLE_CLIENT_ID:'client-id',MAGIC_ADMIN_ENROLLMENT_EMAIL:email},{onEnroll:value=>logs.push(JSON.parse(value))});
+ const action='magic_admin_status';
+ for(const claims of [{},{sub,email},{sub,email:'other@example.invalid',email_verified:true},{sub:'invalid',email,email_verified:true},{sub:undefined,email,email_verified:true}]){
+  assert.equal(s.post({action,credential:credential(claims)}).error,'forbidden');
+ }
+ assert.deepEqual(logs,[]);
+ const proof=credential({sub,email,email_verified:true});
+ assert.equal(s.post({action,credential:proof}).error,'forbidden');
+ assert.deepEqual(logs,[{event:'whiteboard_staging_owner_subject',subject:sub}]);
+ s.store.MAGIC_ADMIN_GOOGLE_SUB=sub;
+ assert.equal(s.post({action,credential:proof}).ok,true);
+ assert.equal(logs.length,1);
 });

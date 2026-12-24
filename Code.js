@@ -79,15 +79,22 @@ function googleKeys_(){
 }
 function adminGoogleExpiry_(p,credential){
  const aud=p.getProperty('GOOGLE_CLIENT_ID'),owner=p.getProperty('MAGIC_ADMIN_GOOGLE_SUB');
- if(!aud||!owner||typeof credential!=='string'||credential.length>12000)return 0;
+ const enroll=owner?null:p.getProperty('MAGIC_ADMIN_ENROLLMENT_EMAIL');
+ if(!aud||(!owner&&!enroll)||typeof credential!=='string'||credential.length>12000)return 0;
  const parts=credential.split('.');
  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)))return 0;
  let header,claims;
  try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return 0;}
- if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||claims.sub!==owner||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
+ if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return 0;
+ if(owner?claims.sub!==owner:claims.email_verified!==true||claims.email!==enroll||!/^\d{15,30}$/.test(claims.sub??''))return 0;
  const key=googleKeys_().find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
  if(!key)return 0;
- try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])?claims.exp:0;}catch(_){return 0;}
+ try{
+  if(!WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2]))return 0;
+  // Temporary staging-only enrollment; always deny until the subject is set.
+  if(!owner){console.info(JSON.stringify({event:'whiteboard_staging_owner_subject',subject:claims.sub}));return 0;}
+  return claims.exp;
+ }catch(_){return 0;}
 }
 function auth_(p,id,body){
  const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
