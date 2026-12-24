@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
+import {createHmac} from 'node:crypto';
 const src=readFileSync('Code.js','utf8');
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(extra={},opts={}){
@@ -12,7 +13,7 @@ function create(extra={},opts={}){
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const context={Utilities:{computeHmacSha256Signature:(value,key)=>[...createHmac('sha256',key).update(value).digest()].map(x=>x>127?x-256:x)},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},DriveApp:{getFileById:()=>f},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  const c=vm.createContext(context);
  new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
@@ -264,4 +265,30 @@ test('magic management rejects busy lock and preserves existing token',()=>{
  const before=s.store.MAGIC_TOKEN;
  assert.equal(s.post({action:'magic_admin_revoke',credential:'owner',expectedToken:before}).error,'busy');
  assert.equal(s.store.MAGIC_TOKEN,before);
+});
+
+test('google login issues an admin token for the shared session; magic login does not',()=>{
+ const s=authCreate();
+ const ok=s.post({action:'auth',credential:'owner'});
+ assert.equal(ok.admin,true);assert.match(ok.adminToken,/^v1\.\d+\.[a-f0-9]{64}$/);
+ // Admin operations accept the token without a fresh Google credential.
+ assert.equal(s.post({action:'magic_admin_status',adminToken:ok.adminToken}).ok,true);
+ const magic=s.post({action:'magic',token:'magic-token'.repeat(4)});
+ assert.equal(magic.admin,false);assert.equal(magic.adminToken,undefined);
+ assert.equal(s.post({action:'magic_admin_status',adminToken:magic.viewToken}).error,'forbidden');
+});
+test('admin token rejects expired, malformed, forged and unconfigured cases',()=>{
+ const s=authCreate();
+ const ok=s.post({action:'auth',credential:'owner'});
+ const [v,exp,sig]=ok.adminToken.split('.');
+ assert.equal(s.post({action:'magic_admin_status',adminToken:`${v}.${Number(exp)-40*24*60*60*1000}.${sig}`}).error,'forbidden');
+ assert.equal(s.post({action:'magic_admin_status',adminToken:'garbage'}).error,'forbidden');
+ assert.equal(s.post({action:'magic_admin_status',adminToken:`v1.${exp}.${'0'.repeat(64)}`}).error,'forbidden');
+ assert.equal(s.post({action:'magic_admin_status',adminToken:123}).error,'forbidden');
+ const secret=authCreate(authInfo,200,{ADMIN_TOKEN_SECRET:'dedicated-secret'});
+ const issued=secret.post({action:'auth',credential:'owner'});
+ assert.equal(secret.post({action:'magic_admin_status',adminToken:issued.adminToken}).ok,true);
+ assert.equal(s.post({action:'magic_admin_status',adminToken:issued.adminToken}).error,'forbidden');
+ const bare=create({VIEW_TOKEN:''});
+ assert.equal(bare.post({action:'magic_admin_status',adminToken:ok.adminToken}).error,'forbidden');
 });

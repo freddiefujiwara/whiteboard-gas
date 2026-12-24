@@ -63,17 +63,35 @@ function ownerCredential_(p,credential){
  const info=JSON.parse(res.getContentText());
  return info.aud===clientId&&owners.includes(info.email)&&info.email_verified==='true';
 }
+// A Google login also issues a 30-day admin token for the shared session, so
+// magic administration does not depend on the ~1-hour Google credential.
+// A magic-link login never receives one: same session, no admin permission.
+function adminSecret_(p){return p.getProperty('ADMIN_TOKEN_SECRET')||p.getProperty('VIEW_TOKEN')||'';}
+function adminSignature_(p,exp){
+ const bytes=Utilities.computeHmacSha256Signature('wb-admin:'+exp,adminSecret_(p));
+ return bytes.map(b=>(b<0?b+256:b).toString(16).padStart(2,'0')).join('');
+}
+function issueAdminToken_(p){
+ const exp=Date.now()+30*24*60*60*1000;
+ return 'v1.'+exp+'.'+adminSignature_(p,exp);
+}
+function validAdminToken_(p,token){
+ if(typeof token!=='string'||!adminSecret_(p))return false;
+ const m=token.match(/^v1\.(\d{10,16})\.([a-f0-9]{64})$/);
+ return Boolean(m)&&Number(m[1])>Date.now()&&adminSignature_(p,m[1])===m[2];
+}
 function auth_(p,id,body){
  const endpoint=p.getProperty('REALTIME_ENDPOINT'),viewToken=p.getProperty('VIEW_TOKEN');
  if(!endpoint||!viewToken||!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
- return json_({ok:true,endpoint,viewToken,boardFileId:id});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id,admin:true,adminToken:issueAdminToken_(p)});
 }
 
 // Administration is deliberately NOT authorized by MAGIC_TOKEN or VIEW_TOKEN.
-// A verified owner Google ID token is checked on every operation. Revocation
+// It requires the admin token issued at Google login (or a fresh verified
+// owner Google ID token). Revocation
 // disables future link exchanges and legacy magic writes, not issued VIEW_TOKENs.
 function magicAdmin_(p,body){
- if(!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
+ if(!validAdminToken_(p,body.adminToken)&&!ownerCredential_(p,body.credential))return json_({ok:false,error:'forbidden'});
  const current=()=>p.getProperty('MAGIC_TOKEN')||'';
  const state=()=>{const token=current();return json_({ok:true,active:token.length>=32,token:token.length>=32?token:null});};
  if(body.action==='magic_admin_status')return state();
@@ -99,7 +117,7 @@ function magicAdmin_(p,body){
 function magic_(p,id,body){
  const token=p.getProperty('MAGIC_TOKEN'), endpoint=p.getProperty('REALTIME_ENDPOINT'), viewToken=p.getProperty('VIEW_TOKEN');
  if(!token||token.length<32||typeof body.token!=='string'||body.token!==token||!endpoint||!viewToken)return json_({ok:false,error:'forbidden'});
- return json_({ok:true,endpoint,viewToken,boardFileId:id});
+ return json_({ok:true,endpoint,viewToken,boardFileId:id,admin:false});
 }
 function doGet(e) {
  try {
