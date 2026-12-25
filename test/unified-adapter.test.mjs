@@ -1,0 +1,297 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
+import {createHash,randomUUID} from 'node:crypto';
+import {createJournalModel,latestId} from '../prototype/unified-journal.mjs';
+
+const generation='a'.repeat(64),key='dedicated-unified-key'.repeat(2),token='viewer-token'.repeat(3);
+const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM';
+const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4000-8000-000000000002';
+const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
+const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
+const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
+const sources=['Code.js','UnifiedJournal.js','UnifiedAdapter.js'].map(name=>({name,source:readFileSync(new URL('../'+name,import.meta.url),'utf8')}));
+function fixture(options={}){
+ const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,BOARD_WRITE_KEY:'old-write-key'.repeat(3),MAGIC_TOKEN:'old-magic-key'.repeat(3),
+  UNIFIED_JOURNAL_ENABLED:'true',UNIFIED_JOURNAL_ENV:'staging',UNIFIED_JOURNAL_STAGING_SCRIPT_ID:stage,UNIFIED_JOURNAL_GENERATION:generation,
+  UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
+ const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
+ const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
+  assert.match(name,/^unified-journal-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
+  if(fault.create)throw Error('quota');
+  const fileId='f'+(++calls.allocated),file=resource({name,raw,getId:()=>fileId,getName:()=>file.name,getBlob:()=>({getDataAsString:()=>file.raw}),
+   getParents:()=>{let used=false;return {hasNext:()=>!used,next:()=>{used=true;return {getId:()=>file.parent};}};},
+   parent:folderId,setTrashed:()=>assert.fail('never trash any file')});
+  if(fault.filePrivate)file.getSharingAccess=()=> 'ANYONE';
+  if(fault.fileName)file.name='wrong';
+  if(fault.fileParent)file.parent='other';
+  if(fault.fileRead)file.raw+=' ';
+  files.set(fileId,file);return file;
+ }});
+ let held=false;
+ const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
+  ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
+  Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
+  LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
+ for(const s of sources)new vm.Script(s.source,{filename:process.cwd()+'/'+s.name}).runInContext(context);
+ const normalize=b=>JSON.parse(JSON.stringify(context.validate_(b))),model=createJournalModel(normalize);
+ const snapshot=(records=[],tombstones=[])=>({generation,records,tombstones,complete:true});
+ const post=(action,fields={},auth={key,owner:ownerId})=>context.doPost({postData:{contents:JSON.stringify({action,generation,...auth,...fields})}});
+ const claim=(owner=ownerId)=>post('journal_claim',{owner});
+ const init=(records=[],tombstones=[])=>{const got=claim();return got.ok?post('journal_init',{snapshot:snapshot(records,tombstones)}):got;};
+ const publish=(head,n,text,number=n,evictId=null)=>({generation,opId:opId(number),expectedSeq:head.state.seq,expectedDigest:head.digest,type:'publish',id:id(n),board:board(text),evictId});
+ const cmd=(head,type,n,number,extra)=>({generation,opId:opId(number),expectedSeq:head.state.seq,expectedDigest:head.digest,type,id:id(n),...extra});
+ const record=(n,order)=>{const b=normalize(board('fixture'+n));return {id:id(n),contentId:hash(b),version:1,order,inserted:false,board:b};};
+ const project=(head,op)=>{const r=model.apply(head,op);assert.equal(r.ok,true,JSON.stringify(r));return {r,response:post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest})};};
+ const file=()=>files.get(JSON.parse(values[pointer]).fileId);
+ return {values,calls,files,fault,folder,context,model,post,init,claim,snapshot,publish,cmd,record,project,file};
+}
+const err=(r,error)=>assert.deepEqual(r,{ok:false,error});
+const ok=r=>{assert.equal(r.ok,true,JSON.stringify(r));return r;};
+
+test('staging and credential gates fail closed; dormant legacy APIs unchanged',()=>{
+ for(const values of [
+  {UNIFIED_JOURNAL_ENABLED:'false'},{UNIFIED_JOURNAL_ENV:'production'},{UNIFIED_JOURNAL_STAGING_SCRIPT_ID:''},
+  {UNIFIED_JOURNAL_GENERATION:'invalid'},{UNIFIED_JOURNAL_KEY:'short'},{UNIFIED_JOURNAL_KEY:token},
+  {UNIFIED_JOURNAL_FOLDER_ID:''},{whiteboard_history_folder:folderId},{UNIFIED_JOURNAL_FOLDER_ID:'seed'}
+ ]){
+  const f=fixture({values});err(f.init(),'unified forbidden');assert.equal(f.calls.folderReads,0);
+ }
+ const f=fixture({fault:{project:'not-stage'}});err(f.init(),'unified forbidden');
+ const g=fixture();err(g.post('journal_read',{}, {token}),'unified forbidden');err(g.post('journal_pending_read',{}, {key}),'unified forbidden');
+ err(g.post('journal_read',{generation:id(2)}),'unified forbidden');
+ err(g.post('journal_pending_accept',{}, {token:'bad'}),'unified forbidden');
+ err(g.post('journal_read'),'journal not initialized');
+ const inactive=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});
+ ok(inactive.post('write_view',{board:board('legacy')},{token}));
+ assert.ok(inactive.values.board_meta);assert.equal(inactive.values[pointer],undefined);
+ const enabled=fixture();
+ for(const action of ['write_view','history_put','history_update','history_delete','insert_history','history_restore_live','publish_fallback','fallback_ack','publish_view',undefined])err(enabled.post(action,{board:board('fenced')},{token}),'legacy writer fenced');
+ assert.equal(enabled.values.board_meta,undefined);
+ assert.equal(enabled.values[pointer],undefined);
+ assert.deepEqual(enabled.post('history_list',{}, {token}).entries,[]);
+});
+test('actual doPost initializes private full snapshot, projects publish/edit/delete and preserves exact idempotent receipt',()=>{
+ const f=fixture(),a=f.record(1,10),initial=ok(f.init([a]));
+ assert.equal(initial.latestId,a.id);assert.equal(initial.authority,'distributor');assert.equal(initial.mode,'staging-isolated');
+ const firstPointer=f.values[pointer];assert.equal(f.calls.allocated,1);
+ assert.equal(ok(f.init([a])).confirmed.digest,initial.confirmed.digest);assert.equal(f.values[pointer],firstPointer);
+ err(f.init([]),'journal already initialized');
+ const op=f.publish(initial.confirmed,2,'new'),{r,response}=f.project(initial.confirmed,op);
+ assert.equal(response.ok,true);assert.equal(response.digest,r.envelope.digest);assert.deepEqual(response.receipt,r.receipt);
+ assert.equal(response.confirmed.state.records.length,2);assert.equal(latestId(response.confirmed),id(2));
+ const edit=f.cmd(response.confirmed,'edit',2,3,{board:board('edited'),expectedVersion:1}),edited=f.project(response.confirmed,edit).response;
+ assert.equal(edited.ok,true);assert.equal(edited.confirmed.state.records.at(-1).version,2);
+ const retry=ok(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest}));
+ assert.equal(retry.duplicate,true);assert.equal(retry.digest,r.envelope.digest);assert.equal(retry.confirmed.digest,edited.confirmed.digest);
+ const del=f.cmd(edited.confirmed,'delete',2,4,{expectedVersion:2}),deleted=ok(f.project(edited.confirmed,del).response);
+ assert.equal(latestId(deleted.confirmed),a.id);
+ const last=f.cmd(deleted.confirmed,'delete',1,5,{expectedVersion:1}),empty=ok(f.project(deleted.confirmed,last).response);
+ assert.equal(latestId(empty.confirmed),null);assert.equal(empty.confirmed.state.records.length,0);
+ assert.equal(f.files.size,5);assert.equal(f.values.board_meta,undefined);assert.equal(f.values.whiteboard_history_index,undefined);
+ assert.equal(ok(f.post('journal_read')).confirmed.digest,empty.confirmed.digest);
+ err(f.post('journal_unknown'),'invalid unified action');
+});
+test('pending publish/edit/delete use provisional tail and commit only through exact distributor projection',()=>{
+ const f=fixture(),initial=ok(f.init()),p=f.publish(initial.confirmed,1,'new');
+ const a=ok(f.post('journal_pending_accept',{op:p,expectedRevision:initial.revision},{token}));
+ assert.equal(a.pending,true);assert.equal(a.latestId,null);assert.equal(a.preview.latestId,id(1));assert.equal(a.preview.provisional,true);
+ assert.equal(a.confirmed.state.records.length,0);
+ const e={...f.cmd(initial.confirmed,'edit',1,2,{board:board('edited'),expectedVersion:1}),expectedSeq:a.preview.expectedSeq,expectedDigest:a.preview.expectedDigest};
+ const b=ok(f.post('journal_pending_accept',{op:e,expectedRevision:a.revision},{token}));
+ const d={...f.cmd(initial.confirmed,'delete',1,3,{expectedVersion:2}),expectedSeq:b.preview.expectedSeq,expectedDigest:b.preview.expectedDigest};
+ const c=ok(f.post('journal_pending_accept',{op:d,expectedRevision:b.revision},{token}));
+ assert.equal(c.preview.latestId,null);assert.deepEqual(c.confirmed.state.tombstones,[]);
+ const viewer=ok(f.post('journal_pending_read',{}, {token}));assert.equal(viewer.pendingCount,3);assert.equal(viewer.pending,undefined);
+ const internal=ok(f.post('journal_read'));assert.deepEqual(internal.pending,[p,e,d]);
+ const repeat=ok(f.post('journal_pending_accept',{op:p,expectedRevision:initial.revision},{token}));assert.equal(repeat.duplicate,true);
+ err(f.post('journal_pending_accept',{op:{...p,board:board('different')},expectedRevision:c.revision},{token}),'operation id conflict');
+ let head=initial.confirmed;
+ for(const op of [p,e,d]){const response=ok(f.project(head,op).response);head=response.confirmed;}
+ assert.equal(latestId(head),null);assert.equal(head.state.tombstones[0].id,id(1));assert.equal(ok(f.post('journal_read')).pendingCount,0);
+ const confirmed=ok(f.post('journal_pending_accept',{op:p,expectedRevision:0},{token}));
+ assert.equal(confirmed.pending,false);assert.equal(confirmed.duplicate,true);assert.equal(confirmed.receipt.opId,p.opId);
+ assert.equal(confirmed.digest,f.model.apply(initial.confirmed,p).envelope.digest);
+});
+test('projection conflicts, receipt mismatch, queue conflict and pending deletion never mutate confirmed on their own',()=>{
+ const f=fixture(),a=f.record(1,10),initial=ok(f.init([a])),op=f.cmd(initial.confirmed,'delete',1,1,{expectedVersion:1});
+ const queued=ok(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token}));
+ err(f.post('journal_pending_accept',{op:f.publish(initial.confirmed,2,'stale queue'),expectedRevision:0},{token}),'fallback queue conflict');
+ const other=f.cmd(initial.confirmed,'edit',1,2,{board:board('other'),expectedVersion:1}),r=f.model.apply(initial.confirmed,other);
+ err(f.post('journal_project',{op:other,receipt:r.receipt,digest:id(99)}),'projection receipt mismatch');
+ const edited=ok(f.project(initial.confirmed,other).response);
+ assert.equal(edited.pendingCount,1);assert.equal(ok(f.post('journal_read')).blocked.error,'snapshot conflict');
+ err(f.post('journal_project',{op,receipt:{},digest:id(99)}),'snapshot conflict');
+ assert.equal(ok(f.post('journal_read')).confirmed.state.tombstones.length,0);
+ assert.equal(queued.preview.latestId,null);
+});
+test('ScriptLock, fence recheck and pointer readback around ambiguous commits',()=>{
+ const f=fixture({fault:{busy:true}});err(f.init(),'busy');assert.equal(f.calls.released,0);
+ f.fault.busy=false;f.fault.beforeLock=()=>{f.values.UNIFIED_JOURNAL_GENERATION=id(9);};
+ err(f.init(),'unified forbidden');assert.equal(f.calls.released,1);delete f.fault.beforeLock;f.values.UNIFIED_JOURNAL_GENERATION=generation;
+ f.fault.set='before';err(f.init(),'journal commit unconfirmed');assert.equal(f.values[pointer],undefined);assert.equal(f.files.size,1);
+ f.fault.set='after';const initial=ok(f.init());assert.equal(f.files.size,2);
+ const old=f.values[pointer],op=f.publish(initial.confirmed,1,'new'),r=f.model.apply(initial.confirmed,op);
+ f.fault.set='before';err(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest}),'journal commit unconfirmed');
+ assert.equal(f.values[pointer],old);assert.equal(ok(f.post('journal_read')).confirmed.digest,initial.confirmed.digest);
+ f.fault.set='after';const committed=ok(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest}));
+ assert.equal(committed.confirmed.digest,r.envelope.digest);assert.equal(ok(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest})).duplicate,true);
+});
+test('private folder, immutable file integrity and unknown pointer failures fail closed',()=>{
+ for(const flag of ['filePrivate','fileName','fileParent','fileRead']){
+  const f=fixture({fault:{[flag]:true}});err(f.init(),'journal commit unconfirmed');assert.equal(f.values[pointer],undefined);
+ }
+ const f=fixture();f.folder.getSharingAccess=()=> 'ANYONE';err(f.init(),'journal unavailable');assert.equal(f.values[pointer],undefined);
+ const quota=fixture({fault:{create:true}});err(quota.init(),'journal unavailable');assert.equal(quota.values[pointer],undefined);
+ const g=fixture();ok(g.init());const original=g.values[pointer],file=g.file(),raw=file.raw;
+ for(const bad of ['{}',JSON.stringify({...JSON.parse(original),generation:id(8)})]){
+  g.values[pointer]=bad;err(g.post('journal_read'),'journal unavailable');
+ }
+ g.values[pointer]=original;file.parent='other';err(g.post('journal_read'),'journal unavailable');file.parent=folderId;
+ file.getSharingAccess=()=> 'ANYONE';err(g.post('journal_read'),'journal unavailable');file.getSharingAccess=()=> 'PRIVATE';
+ file.raw='{}';err(g.post('journal_read'),'journal unavailable');file.raw=raw;
+ const forged=JSON.parse(raw);forged.ledger.revision=2;file.raw=JSON.stringify(forged);g.values[pointer]=JSON.stringify({...JSON.parse(original),digest:hash(forged)});
+ err(g.post('journal_read'),'journal unavailable');
+});
+
+test('oldest eviction is exact at capacity; unknown records and tombstones never removed',()=>{
+ const f=fixture(),records=Array.from({length:20},(_,i)=>f.record(i+1,i+1)),dead={id:id(99),kind:'legacy',marker:'1'};
+ const initial=ok(f.init(records,[dead]));
+ const refused=f.publish(initial.confirmed,21,'new',21,null);
+ err(f.post('journal_project',{op:refused,receipt:{},digest:id(8)}),'history capacity');
+ const wrong=f.publish(initial.confirmed,21,'new',21,records[1].id);
+ err(f.post('journal_project',{op:wrong,receipt:{},digest:id(8)}),'history capacity');
+ const right=f.publish(initial.confirmed,21,'new',21,records[0].id),r=ok(f.project(initial.confirmed,right).response);
+ assert.deepEqual(r.confirmed.state.records.slice(0,-1),records.slice(1));
+ assert.deepEqual(r.confirmed.state.tombstones,[dead,{id:records[0].id,kind:'evicted',marker:right.opId}]);
+ const resurrect=f.publish(r.confirmed,99,'no',22,records[1].id);
+ err(f.post('journal_project',{op:resurrect,receipt:{},digest:id(8)}),'id unavailable');
+});
+test('duplicate projection can settle a later pending intent without discarding an earlier conflicted draft',()=>{
+ const f=fixture(),initial=ok(f.init()),p1=f.publish(initial.confirmed,1,'first'),r1=f.model.apply(initial.confirmed,p1);
+ const p2=f.publish(r1.envelope,2,'second');
+ const q1=ok(f.post('journal_pending_accept',{op:p2,expectedRevision:initial.revision},{token}));
+ ok(f.post('journal_pending_accept',{op:p1,expectedRevision:q1.revision},{token}));
+ ok(f.project(initial.confirmed,p1).response);
+ const r2=ok(f.project(r1.envelope,p2).response);
+ assert.equal(r2.pendingCount,1);
+ const settled=ok(f.post('journal_project',{op:p1,receipt:r1.receipt,digest:r1.envelope.digest}));
+ assert.equal(settled.duplicate,true);assert.equal(settled.pendingCount,0);
+ const g=fixture(),start=ok(g.init()),op=g.publish(start.confirmed,1,'actual'),altered={...op,board:board('conflicting')};
+ ok(g.post('journal_pending_accept',{op:altered,expectedRevision:start.revision},{token}));
+ const actual=g.project(start.confirmed,op);
+ assert.equal(actual.response.pendingCount,1);
+ const before=g.calls.allocated;
+ const replay=ok(g.post('journal_project',{op,receipt:actual.r.receipt,digest:actual.r.envelope.digest}));
+ assert.equal(replay.pendingCount,1);assert.equal(g.calls.allocated,before);
+});
+test('invalid bootstrap, queue persistence failures and exhausted revision reject without mutation',()=>{
+ const f=fixture();ok(f.claim());
+ err(f.post('journal_init',{snapshot:{...f.snapshot(),complete:false}}),'invalid bootstrap snapshot');
+ err(f.post('journal_init',{snapshot:{...f.snapshot(),generation:id(8)}}),'invalid bootstrap snapshot');
+ const initial=ok(f.init()),old=f.values[pointer],op=f.publish(initial.confirmed,1,'pending');
+ f.fault.set='before';
+ err(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token}),'journal commit unconfirmed');
+ assert.equal(f.values[pointer],old);
+ f.fault.set='after';ok(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token}));
+ const raw=JSON.parse(f.file().raw);raw.ledger.revision=Number.MAX_SAFE_INTEGER;f.file().raw=JSON.stringify(raw);
+ f.values[pointer]=JSON.stringify({...JSON.parse(f.values[pointer]),digest:hash(raw),revision:raw.ledger.revision});
+ const actual=f.model.apply(initial.confirmed,op);
+ err(f.post('journal_project',{op,receipt:actual.receipt,digest:actual.envelope.digest}),'fallback queue exhausted');
+});
+test('manifest schema/size bounds and defensive save reject bad data without creating files',()=>{
+ const f=fixture();ok(f.init());const file=f.file(),original=f.values[pointer],raw=file.raw;
+ for(const modify of [
+  m=>{m.schema=2;},m=>{m.ledger.pending=null;},m=>{m.projected=[{opId:opId(1),seq:1,digest:id(1)}];}
+ ]){
+  const m=JSON.parse(raw);modify(m);file.raw=JSON.stringify(m);f.values[pointer]=JSON.stringify({...JSON.parse(original),digest:hash(m)});
+  err(f.post('journal_read'),'journal unavailable');
+ }
+ f.values[pointer]='';err(f.post('journal_read'),'journal unavailable');
+ file.raw='x'.repeat(8*1024*1024+1);f.values[pointer]=original;err(f.post('journal_read'),'journal unavailable');
+ const p=f.context.PropertiesService.getScriptProperties(),c=f.context.unifiedConfig_(p),models=f.context.unifiedModels_();
+ const before=f.calls.allocated;
+ assert.equal(f.context.unifiedSave_(p,c,models,{}),false);
+ // Real canonical synthetic boards exceeding the immutable manifest quota:
+ // direct defensive function test, not a request bypass in the deployed API.
+ const large={schema:1,demo:true,objects:Array.from({length:36},(_,i)=>({id:'i'+i,type:'image',x:0,y:0,w:1,h:1,src:'data:image/png;base64,'+'A'.repeat(118000)}))};
+ const b=JSON.parse(JSON.stringify(f.context.validate_(large)));
+ const records=[1,2].map(n=>({id:id(n),contentId:hash(b),version:1,order:n,inserted:false,board:b}));
+ const initial=f.model.initialize(f.snapshot(records)).envelope;
+ const ledger=models.fallback.create(initial).state;
+ assert.equal(f.context.unifiedSave_(p,c,models,{schema:1,genesisDigest:initial.digest,ledger,projected:[]}),false);
+ assert.equal(f.calls.allocated,before);
+});
+
+test('generation-scoped durable owner claim rejects competing process even with same internal key',()=>{
+ const f=fixture();
+ err(f.post('journal_claim',{owner:'bad'}),'invalid writer owner');
+ err(f.post('journal_init',{snapshot:f.snapshot()}),'writer claim required');
+ err(f.post('journal_release',{expectedSeq:0,expectedDigest:id(8)}),'writer claim required');
+ const c=ok(f.claim());assert.equal(c.claimedOwner,ownerId);assert.equal(c.duplicate,false);
+ const durable=f.values[claimKey],writes=f.calls.claimSets;
+ assert.equal(ok(f.claim()).duplicate,true);assert.equal(f.calls.claimSets,writes);
+ err(f.claim(otherOwner),'writer already claimed');assert.equal(f.values[claimKey],durable);
+ err(f.post('journal_init',{snapshot:f.snapshot(),owner:otherOwner}),'writer claim required');
+ err(f.post('journal_release',{expectedSeq:0,expectedDigest:id(8)}),'writer release not settled');
+ const initial=ok(f.init());
+ assert.equal(initial.claimed,true);assert.equal(initial.claimedOwner,ownerId);
+ const hidden=ok(f.post('journal_read',{}, {key}));assert.equal(hidden.claimed,true);assert.equal(hidden.claimedOwner,null);
+ const other=ok(f.post('journal_read',{owner:otherOwner}));assert.equal(other.claimedOwner,null);
+ const viewer=ok(f.post('journal_pending_read',{}, {token}));assert.equal(viewer.claimedOwner,undefined);
+ const op=f.publish(initial.confirmed,1,'a'),r=f.model.apply(initial.confirmed,op);
+ err(f.post('journal_project',{owner:otherOwner,op,receipt:r.receipt,digest:r.envelope.digest}),'writer claim required');
+ err(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest},{key}),'writer claim required');
+ assert.equal(ok(f.post('journal_read')).confirmed.digest,initial.confirmed.digest);
+ assert.equal(ok(f.project(initial.confirmed,op).response).confirmed.digest,r.envelope.digest);
+ assert.equal(ok(f.claim()).duplicate,true); // same durable identity restart
+ err(f.claim(otherOwner),'writer already claimed'); // no clock/lease takeover
+});
+test('explicit clean release requires matching owner/head, no pending; new owner can claim only settled checkpoint',()=>{
+ const f=fixture(),initial=ok(f.init());
+ const release=(head,fields={})=>f.post('journal_release',{owner:ownerId,expectedSeq:head.state.seq,expectedDigest:head.digest,...fields});
+ err(release(initial.confirmed,{owner:'bad'}),'invalid writer release');
+ err(release(initial.confirmed,{owner:otherOwner}),'writer claim required');
+ err(release(initial.confirmed,{expectedDigest:id(99)}),'writer release not settled');
+ const op=f.publish(initial.confirmed,1,'a');
+ ok(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token}));
+ err(release(initial.confirmed),'writer release not settled');
+ const head=ok(f.project(initial.confirmed,op).response).confirmed;
+ err(release(initial.confirmed),'writer release not settled');
+ const done=ok(release(head));assert.equal(done.duplicate,false);assert.equal(done.claimedOwner,null);
+ const read=ok(f.post('journal_read'));assert.equal(read.claimed,false);assert.equal(read.claimedOwner,null);
+ assert.equal(ok(release(head)).duplicate,true);
+ err(release(head,{owner:otherOwner}),'writer claim required');
+ // Offline viewers may still queue while distributor is stopped; confirmed
+ // checkpoint does not move, next explicit claimant can recover FIFO.
+ const later=f.publish(head,2,'later');
+ ok(f.post('journal_pending_accept',{op:later,expectedRevision:read.revision},{token}));
+ const newOwner=ok(f.claim(otherOwner));assert.equal(newOwner.duplicate,false);assert.equal(newOwner.claimedOwner,otherOwner);
+ err(f.claim(),'writer already claimed');
+ const next=f.model.apply(head,later);
+ err(f.post('journal_project',{op:later,receipt:next.receipt,digest:next.envelope.digest}),'writer claim required');
+ const committed=ok(f.post('journal_project',{owner:otherOwner,op:later,receipt:next.receipt,digest:next.envelope.digest}));
+ assert.equal(committed.pendingCount,0);
+ assert.equal(committed.confirmed.digest,next.envelope.digest);
+});
+test('ambiguous claim/release writes are confirmed only by exact readback; no implicit adoption after corruption',()=>{
+ const f=fixture({fault:{claimSet:'before'}});
+ err(f.claim(),'writer claim unconfirmed');assert.equal(f.values[claimKey],undefined);
+ f.fault.claimSet='after';assert.equal(ok(f.claim()).duplicate,false);
+ const init=ok(f.init()),old=f.values[claimKey],fields={expectedSeq:0,expectedDigest:init.confirmed.digest};
+ f.fault.claimSet='before';err(f.post('journal_release',fields),'writer release unconfirmed');
+ assert.equal(f.values[claimKey],old);err(f.claim(otherOwner),'writer already claimed');
+ f.fault.claimSet='after';assert.equal(ok(f.post('journal_release',fields)).duplicate,false);
+ const released=f.values[claimKey];
+ delete f.values[claimKey];err(f.claim(otherOwner),'writer claim missing');err(f.post('journal_read'),'writer claim missing');
+ for(const bad of ['{}',JSON.stringify({...JSON.parse(released),generation:id(3)}),JSON.stringify({generation,owner:null,release:null}),
+  JSON.stringify({generation,owner:'bad',release:null}),JSON.stringify({generation,owner:null,release:{owner:ownerId,seq:0,digest:'bad'}})]){
+  f.values[claimKey]=bad;err(f.claim(otherOwner),'journal unavailable');
+ }
+ f.values[claimKey]=JSON.stringify({...JSON.parse(released),release:{owner:ownerId,seq:1,digest:id(3)}});
+ err(f.claim(otherOwner),'writer release checkpoint mismatch');
+ f.values[claimKey]=released;ok(f.claim(otherOwner));
+});

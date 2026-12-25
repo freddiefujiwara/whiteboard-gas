@@ -282,6 +282,7 @@ function doPost(e) {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
+  if(typeof body?.action==='string'&&body.action.startsWith('journal_'))return unifiedJournal_(p,body);
   if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='logout_session')return logout_(p,body.sessionToken);
   if(['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke'].includes(body?.action))return magicAdmin_(p,body);
@@ -294,6 +295,9 @@ function doPost(e) {
    if(body.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
    return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
   }
+  // Isolated staging fence: old board mutation routes must not compete.
+  // Disabled deployments preserve their existing API exactly.
+  if(p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p)&&!['history_list','history_get','fallback_get','render_timing'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
   if(body?.action==='write_view'){
    const viewToken=p.getProperty('VIEW_TOKEN');
    if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});

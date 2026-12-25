@@ -5,9 +5,9 @@
   "private": true,
   "scripts": {
     "test": "node --test",
-    "coverage": "c8 --all --include=Code.js --include=prototype/unified-journal.mjs --include=prototype/pending-fallback.mjs --per-file --check-coverage --lines 100 --branches 100 --functions 100 --statements 100 --reporter=text node --test",
-    "build:gas": "esbuild JwtLibrary.mjs --bundle --platform=browser --define:self=globalThis --define:window=globalThis --define:navigator=globalThis.navigator --target=es2019 --format=iife --global-name=WhiteboardJwt --minify --outfile=JwtLibrary.js --banner:js='if(typeof globalThis.navigator === \"undefined\"){globalThis.navigator={};}'",
-    "pretest": "npm run build:gas && git diff --exit-code -- JwtLibrary.js",
+    "coverage": "c8 --all --include=Code.js --include=UnifiedAdapter.js --include=prototype/unified-journal.mjs --include=prototype/pending-fallback.mjs --per-file --check-coverage --lines 100 --branches 100 --functions 100 --statements 100 --reporter=text node --test",
+    "build:gas": "esbuild JwtLibrary.mjs --bundle --platform=browser --define:self=globalThis --define:window=globalThis --define:navigator=globalThis.navigator --target=es2019 --format=iife --global-name=WhiteboardJwt --minify --outfile=JwtLibrary.js --banner:js='if(typeof globalThis.navigator === \"undefined\"){globalThis.navigator={};}' && node scripts/build-unified.mjs",
+    "pretest": "npm run build:gas && git diff --exit-code -- JwtLibrary.js UnifiedJournal.js",
     "precoverage": "npm run build:gas"
   },
   "devDependencies": {
