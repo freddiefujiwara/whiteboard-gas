@@ -40,6 +40,14 @@ jobs:
       - name: Write clasp credentials
         run: |
           echo '${{ secrets.CLASPRC_JSON }}' > ~/.clasprc.json
+      - name: Require existing production deployment
+        env:
+          DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+        run: |
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            echo "Production deployment ID is required; do not create a new URL." >&2
+            exit 1
+          fi
       - name: Push to Apps Script (production)
         run: clasp push --force
       - name: Create version
@@ -48,18 +56,14 @@ jobs:
           OUT=$(clasp create-version "Auto deploy from Node CI")
           VER=$(echo "$OUT" | grep -Eo '[0-9]+' | tail -1)
           echo "ver=$VER" >> $GITHUB_OUTPUT
-      - name: Deploy
+      - name: Update existing production deployment
+        env:
+          DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
         run: |
-          if [ -n "${{ secrets.DEPLOYMENT_ID }}" ]; then
-            clasp update-deployment \
-              "${{ secrets.DEPLOYMENT_ID }}" \
-              -V "${{ steps.version.outputs.ver }}" \
-              -d "Auto deploy from Node CI"
-          else
-            clasp create-deployment \
-              -V "${{ steps.version.outputs.ver }}" \
-              -d "Auto deploy from Node CI"
-          fi
+          clasp update-deployment \
+            "$DEPLOYMENT_ID" \
+            -V "${{ steps.version.outputs.ver }}" \
+            -d "Auto deploy from Node CI"
 
   deploy-staging:
     needs: test
