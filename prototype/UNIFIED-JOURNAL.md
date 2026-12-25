@@ -12,20 +12,32 @@ in a VM. The result is not evidence of Apps Script transactional durability.
   Existing IDs, including edited history IDs, keep their URLs. New IDs are
   generated once by the future trusted writer; identical content may produce
   distinct records with distinct IDs. Only opId retries are deduplicated.
-* The manifest contains generation, sequence, liveId, ordered records,
-  tombstones and receipts. A record carries ID, contentId (legacy canonical
-  JSON SHA-256), version, order, inserted, and a board (a private blob reference
-  in the future adapter). Imported legacy rev becomes order without re-ranking.
-  Generation and sequence are distinct from immutable ID and content hash.
+* The manifest contains generation, sequence, chronological records,
+  tombstones and receipts. **There is no separately persisted live/latest ID**
+  in the manifest, envelope or receipts. Derived latestId is the ID of the
+  last retained record, or null for an empty timeline. A record carries ID,
+  contentId (legacy canonical JSON SHA-256), version, order, inserted, and
+  board (a private blob reference in the future adapter). Imported legacy rev
+  becomes order without re-ranking: reverse the existing newest-first sequence
+  to oldest-first, including reversing the existing lexical ID tie-break for
+  equal revisions. The legacy view order/URLs are preserved when presenting
+  newest-first. Generation and sequence are distinct from immutable ID and
+  content hash. Display selection is a separate, transient per-viewer state,
+  never a field of the authoritative journal.
 * Migration initializes only from a complete, consistency-checked shadow
   snapshot, never a partial history_list. It preserves exactly the supplied
-  archive, deletion generations, order, pointer, and canonical data. It rejects
+  archive, deletion generations, order, and canonical data. It rejects
   invalid IDs, hashes, order, duplicate IDs and record/tombstone overlap.
   The phase 1 shadow must have resolved all diagnostics first. In particular,
   a tombstoned raw live ID is never restored implicitly. Explicit privileged
   legacy recovery must compare the exact tombstone generation and live
-  revision and have capacity; otherwise choose an already retained figure
-  explicitly, or an empty live pointer. No mutation is performed by initialize.
+  revision and have capacity; otherwise keep the tombstone and derive latest
+  solely from retained records. A legacy raw live ID differing from the
+  derived latest is a visible migration discrepancy to report, not a reason
+  to reorder, resurrect, or silently change a stable ID. Explicitly resolve
+  unregistered raw and capacity diagnostics before admission; no migration
+  eviction. A viewer may transiently select an older retained ID. No mutation
+  is performed by initialize.
 * 20 retained figures maximum. Migration and insert refuse insufficient room.
   Ordinary publish may remove **only** the exact oldest ID explicitly named in
   the operation under the same snapshot CAS; if full and that ID is missing or
@@ -48,15 +60,18 @@ stable id, and type-specific fields:
 
 | Operation | Fields | Effect |
 |---|---|---|
-| publish | board, evictId (null if room) | new record and live pointer together |
-| insert | board | new record, live pointer unchanged |
+| publish | board, evictId (null if room) | append record; derived latest is new tail |
+| insert | board | append record; derived latest is new tail |
 | edit | board, expectedVersion | same ID/order, increment version on content change |
-| delete | expectedVersion | tombstone and pointer update together |
+| delete | expectedVersion | remove record and install tombstone together |
 
-Delete of a current live figure selects the previous retained figure, excluding
-newer inserted figures; if no previous figure, reject, preserving current
-behavior. A historical deletion leaves live pointer unchanged (viewer handles
-navigation). A stale offline draft targeting a deleted ID is not restored;
+Deleting the tail exposes the remaining tail, and deleting the last record
+is permitted: latestId becomes null. Removing a non-tail record leaves latest
+unchanged. Editing never changes order or stable ID. New insert now appends
+and therefore becomes latest just like publish (intentional departure from the
+legacy insert-without-live-change behavior). The inserted flag can still
+preserve provenance and the legacy capacity distinction; selection/following
+is an ephemeral viewer concern. No save of a latest pointer is allowed. A stale offline draft targeting a deleted ID is not restored;
 the caller can explicitly publish a new ID instead. No content-equality
 inference of a stable ID is permitted. Every successful distinct operation,
 including same-content edit, consumes one journal sequence and stores its
@@ -66,6 +81,11 @@ different request, an old generation, a stale sequence/digest, a missing ID
 or record version conflict fails closed. Check duplicate receipt before CAS
 but **after** generation/authentication. The pure model returns a proposed
 new envelope; it never commits storage or acknowledges a real operation.
+The exported latestId(envelope) helper derives presentation metadata only.
+The earlier local phase 2/3 prototype schema containing liveId is incompatible
+with this revised prototype; it was not deployed and must not be silently
+accepted or upgraded. Refresh the reviewed distributor model pin and tests
+before any future adapter/cutover.
 
 ## GAS adapter: atomic publication of one durable reference
 
