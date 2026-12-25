@@ -19,7 +19,13 @@ function unifiedConfig_(p){
  const generation=p.getProperty('UNIFIED_JOURNAL_GENERATION'),key=p.getProperty('UNIFIED_JOURNAL_KEY'),folderId=p.getProperty('UNIFIED_JOURNAL_FOLDER_ID');
  if(!unifiedId_(generation)||typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY'].some(k=>key===p.getProperty(k))||
     !folderId||folderId===p.getProperty(HISTORY_FOLDER_KEY_)||folderId===p.getProperty('BOARD_JSON_FILE_ID'))return null;
- return {generation,key,folderId,mode:unifiedCutoverConfigured_(p)?'staging-cutover-rehearsal':'staging-isolated'};
+ const c={generation,key,folderId,mode:unifiedCutoverConfigured_(p)?'staging-cutover-rehearsal':'staging-isolated'};
+ if(unifiedProjectionConfigured_(p)){
+  const witness=unifiedProjectionConfig_(p,c);
+  if(!witness)return null;
+  return {...c,mode:'staging-synthetic-witnessed',projectionWitness:witness};
+ }
+ return c;
 }
 function unifiedAuth_(p,c,body){
  if(!c||body.generation!==c.generation)return false;
@@ -345,7 +351,9 @@ function unifiedJournal_(p,body){
   const live=unifiedConfig_(p);
   if(!unifiedSame_(live,c)||!unifiedAuth_(p,live,body))return unifiedError_('unified forbidden');
   const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
+  if(body.action==='journal_projection_probe')return unifiedProjectionProbe_(c,body,m,claim);
   if(unifiedCutoverConfigured_(p)){const refused=unifiedCutoverGate_(p,c,body,m,claim,models);if(refused)return refused;}
+  if(c.projectionWitness){const refused=unifiedProjectionGate_(p,c,body,m,claim,models);if(refused)return unifiedError_(refused);}
   if(body.action==='journal_claim')return unifiedClaim_(p,c,body,m,claim);
   if(body.action==='journal_release')return unifiedRelease_(p,c,body,m,claim);
   if(m&&!claim)return unifiedError_('writer claim missing');
@@ -357,7 +365,14 @@ function unifiedJournal_(p,body){
   }
   if(!m)return unifiedError_('journal not initialized');
   if(body.action==='journal_read'||body.action==='journal_pending_read')return unifiedRead_(m,models,c,body.action==='journal_read',claim,body.owner);
-  if(body.action==='journal_project')return unifiedProject_(p,c,models,body,m);
+  if(body.action==='journal_projection_challenge'&&c.projectionWitness)return unifiedProjectionChallenge_(p,c,models,body,m,claim);
+  if(body.action==='journal_project'){
+   if(c.projectionWitness){
+    const error=unifiedProjectionVerify_(p,c,models,body,m);
+    if(error)return unifiedError_(error);
+   }
+   return unifiedProject_(p,c,models,body,m);
+  }
   if(body.action==='journal_pending_accept')return unifiedAccept_(p,c,models,body,m);
   return unifiedError_('invalid unified action');
  }
@@ -378,7 +393,7 @@ function transportMode_(p,body){
   if(!unifiedId_(scope))return unifiedError_('transport scope unavailable');
   const result=(mode,generation=null)=>json_({ok:true,mode,generation,scope});
   if(unifiedProductionConfigured_(p))return result('frozen');
-  if(!unifiedCutoverConfigured_(p)&&!unifiedFence_(p))return result('legacy');
+  if(!unifiedCutoverConfigured_(p)&&!unifiedProjectionConfigured_(p)&&!unifiedFence_(p))return result('legacy');
   try{
    const c=unifiedConfig_(p);
    if(!c)return result('frozen');
@@ -388,7 +403,7 @@ function transportMode_(p,body){
     if(x.state.phase!=='active')return result('frozen');
     unifiedCutoverHead_(x,c,m,claim,models);
    }
-   if(!m||!claim?.owner)return result('frozen');
+   if(!m||!claim?.owner||c.projectionWitness&&(claim.owner!==c.projectionWitness.identity.owner||m.genesisDigest!==c.projectionWitness.genesis))return result('frozen');
    return result('unified',c.generation);
   }catch(_){return result('frozen');}
  }finally{lock.releaseLock();}
@@ -436,21 +451,25 @@ function productionChallenge_(p,c){
  try{p.setProperty(PRODUCTION_CHALLENGE_,raw);}catch(_){}
  return p.getProperty(PRODUCTION_CHALLENGE_)===raw?json_({ok:true,nonce,issuedAt,generation:c.expected.generation,owner:c.expected.owner,activationAllowed:false}):unifiedError_('production challenge unconfirmed');
 }
-function productionAttestation_(c,challenge,compact,now){
+// Both purposes share one canonical signed envelope, pinned-key and
+// freshness check. Purpose-specific predicates must match all payload fields.
+function witnessAttestation_(witness,challenge,compact,now,purpose,accept){
  try{
- if(typeof compact!=='string'||compact.length>12000)return false;
- const parts=compact.split('.');
- if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)&&Utilities.base64EncodeWebSafe(Utilities.base64DecodeWebSafe(x)).replace(/=+$/,'')===x))return false;
- const headerRaw=WhiteboardJwt.decode(parts[0]),payloadRaw=WhiteboardJwt.decode(parts[1]),header=JSON.parse(headerRaw),payload=JSON.parse(payloadRaw);
- if(JSON.stringify(header)!==headerRaw||JSON.stringify(payload)!==payloadRaw)return false;
- if(!unifiedExact_(header,['alg','typ','kid'])||header.alg!=='RS256'||header.typ!=='whiteboard-witness+jws'||header.kid!==c.witness.kid)return false;
- if(!unifiedExact_(payload,productionProofKeys_)||payload.version!==1||payload.purpose!=='cutover-admission'||payload.audience!=='whiteboard-production'||payload.nonce!==challenge.nonce||
-  !unifiedCounter_(payload.iat)||!unifiedCounter_(payload.exp)||payload.exp<=now||payload.exp<=payload.iat||payload.exp-payload.iat>productionMaxAge_||payload.iat<challenge.issuedAt-5000||payload.iat>now+5000||
-  !productionProofFlags_.every(k=>payload[k]===true)||!unifiedExact_(payload.queues,unifiedCutoverQueues_)||!unifiedCutoverQueues_.every(k=>payload.queues[k]===0))return false;
- // Checkpoint ordering in JSON is not semantic; validate fields explicitly.
- if(!productionIdentityKeys_.every(k=>k==='checkpoint'?productionCheckpoint_(payload.checkpoint)&&payload.checkpoint.seq===c.expected.checkpoint.seq&&payload.checkpoint.digest===c.expected.checkpoint.digest:payload[k]===c.expected[k]))return false;
- return WhiteboardJwt.verify(c.witness.jwk,parts[0]+'.'+parts[1],parts[2])===true;
+  if(typeof compact!=='string'||compact.length>12000)return false;
+  const parts=compact.split('.');
+  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)&&Utilities.base64EncodeWebSafe(Utilities.base64DecodeWebSafe(x)).replace(/=+$/,'')===x))return false;
+  const headerRaw=WhiteboardJwt.decode(parts[0]),payloadRaw=WhiteboardJwt.decode(parts[1]),header=JSON.parse(headerRaw),payload=JSON.parse(payloadRaw);
+  if(JSON.stringify(header)!==headerRaw||JSON.stringify(payload)!==payloadRaw)return false;
+  if(!unifiedExact_(header,['alg','typ','kid'])||header.alg!=='RS256'||header.typ!=='whiteboard-witness+jws'||header.kid!==witness.kid)return false;
+  if(payload?.version!==1||payload.purpose!==purpose||payload.audience!=='whiteboard-production'||payload.nonce!==challenge.nonce||
+   !unifiedCounter_(payload.iat)||!unifiedCounter_(payload.exp)||payload.exp<=now||payload.exp<=payload.iat||payload.exp-payload.iat>productionMaxAge_||payload.iat<challenge.issuedAt-5000||payload.iat>now+5000||!accept(payload))return false;
+  return WhiteboardJwt.verify(witness.jwk,parts[0]+'.'+parts[1],parts[2])===true;
  }catch(_){return false;}
+}
+function productionAttestation_(c,challenge,compact,now){
+ return witnessAttestation_(c.witness,challenge,compact,now,'cutover-admission',payload=>
+  unifiedExact_(payload,productionProofKeys_)&&productionProofFlags_.every(k=>payload[k]===true)&&unifiedExact_(payload.queues,unifiedCutoverQueues_)&&unifiedCutoverQueues_.every(k=>payload.queues[k]===0)&&
+  productionIdentityKeys_.every(k=>k==='checkpoint'?productionCheckpoint_(payload.checkpoint)&&payload.checkpoint.seq===c.expected.checkpoint.seq&&payload.checkpoint.digest===c.expected.checkpoint.digest:payload[k]===c.expected[k]));
 }
 function productionAdmit_(p,c,body){
  const challenge=JSON.parse(p.getProperty(PRODUCTION_CHALLENGE_)||'null'),now=Date.now();
@@ -471,4 +490,85 @@ function unifiedProductionAdmission_(p,body){
  }catch(_){response=unifiedError_('production admission unavailable');}
  finally{lock.releaseLock();}
  return response;
+}
+
+// Synthetic VM only: this exact fake script ID is not a live GAS project.
+// Explicitly configured but malformed witness mode never falls back to ordinary
+// staging. Production remains blocked by the separate production gate.
+const PROJECTION_CHALLENGE_='UNIFIED_PROJECTION_WITNESS_CHALLENGE';
+const PROJECTION_BINDING_='UNIFIED_PROJECTION_WITNESS_BINDING';
+const projectionIdentityKeys_=['scope','generation','owner','hostDigest','writerDirectoryDigest','proofDigest'];
+const projectionProofKeys_=['version','purpose','audience','nonce','iat','exp',...projectionIdentityKeys_,'previous','checkpoint','opId'];
+const unifiedProjectionConfigured_=p=>['UNIFIED_PROJECTION_WITNESS_TEST','UNIFIED_PROJECTION_WITNESS_IDENTITY','UNIFIED_PROJECTION_WITNESS_JWK','UNIFIED_PROJECTION_WITNESS_GENESIS',PROJECTION_CHALLENGE_,PROJECTION_BINDING_].some(k=>p.getProperty(k)!=null);
+function unifiedProjectionConfig_(p,c){
+ if(p.getProperty('UNIFIED_PROJECTION_WITNESS_TEST')!=='true'||ScriptApp.getScriptId()!=='synthetic-stage'||unifiedCutoverConfigured_(p))return null;
+ const identity=JSON.parse(p.getProperty('UNIFIED_PROJECTION_WITNESS_IDENTITY')||'null'),witness=productionWitnessKey_(JSON.parse(p.getProperty('UNIFIED_PROJECTION_WITNESS_JWK')||'null')),genesis=p.getProperty('UNIFIED_PROJECTION_WITNESS_GENESIS');
+ if(!unifiedExact_(identity,projectionIdentityKeys_)||!unifiedOwner_(identity.owner)||identity.generation!==c.generation||identity.scope!==p.getProperty('TRANSPORT_SCOPE')||
+  !['scope','generation','hostDigest','writerDirectoryDigest','proofDigest'].every(k=>unifiedId_(identity[k]))||!witness||!unifiedId_(genesis))return null;
+ const binding=historyId_({identity,witness,genesis,keyDigest:historyId_(c.key),folderId:c.folderId,scriptId:ScriptApp.getScriptId()}),saved=p.getProperty(PROJECTION_BINDING_);
+ if(saved==null){
+  if([UNIFIED_POINTER_,UNIFIED_CLAIM_,UNIFIED_BOOTSTRAP_,PROJECTION_CHALLENGE_].some(k=>p.getProperty(k)!=null))return null;
+ }else if(saved!==binding)return null;
+ return {identity,witness,genesis,binding};
+}
+// Read-only preclaim discovery prevents an accidentally targeted ordinary
+// stage from receiving a claim or any initialization mutation.
+function unifiedProjectionProbe_(c,body,m,claim){
+ const w=c.projectionWitness;
+ if(!w)return unifiedError_('invalid unified action');
+ if(body.owner!==w.identity.owner||claim&&claim.owner!==w.identity.owner||m&&(!claim||m.genesisDigest!==w.genesis))return unifiedError_('projection witness authority mismatch');
+ unifiedFolder_(c);
+ return json_({ok:true,mode:'staging-synthetic-witnessed',generation:c.generation,owner:w.identity.owner,genesisDigest:w.genesis});
+}
+function unifiedProjectionGate_(p,c,body,m,claim,models){
+ const w=c.projectionWitness;
+ if(body.action==='journal_release')return 'projection witness release forbidden';
+ if(body.action==='journal_claim'){
+  if(body.owner!==w.identity.owner)return 'projection witness owner required';
+  if(p.getProperty(PROJECTION_BINDING_)==null){
+   try{p.setProperty(PROJECTION_BINDING_,w.binding);}catch(_){}
+   if(p.getProperty(PROJECTION_BINDING_)!==w.binding)return 'projection witness binding unconfirmed';
+  }
+ }else if(claim?.owner!==w.identity.owner)return 'projection witness owner required';
+ if(m&&m.genesisDigest!==w.genesis)return 'projection genesis mismatch';
+ if(body.action==='journal_init'||unifiedBootstrapAction_(body.action)){
+  const digest=body.action==='journal_init'?models.journal.initialize(body.snapshot).envelope?.digest:body.expectedDigest;
+  if(digest!==w.genesis)return 'projection genesis mismatch';
+ }
+ return null;
+}
+function unifiedProjectionRow_(models,body,m){
+ const r=models.journal.apply(m.ledger.confirmed,body.op);
+ if(!r.ok)return {error:r.error};
+ const seq=r.receipt.seq,original=r.duplicate?m.projected[seq-1].digest:r.envelope.digest;
+ if(!unifiedSame_(r.receipt,body.receipt)||original!==body.digest)return {error:'projection receipt mismatch'};
+ const previous={seq:seq-1,digest:seq===1?m.genesisDigest:m.projected[seq-2].digest},checkpoint={seq,digest:original};
+ if(body.op.expectedSeq!==previous.seq||body.op.expectedDigest!==previous.digest)return {error:'projection previous mismatch'};
+ return {row:{previous,checkpoint,opId:r.receipt.opId}};
+}
+function unifiedProjectionChallenge_(p,c,models,body,m,claim){
+ if(body.owner!==claim.owner)return unifiedError_('writer claim required');
+ const result=unifiedProjectionRow_(models,body,m);
+ if(result.error)return unifiedError_(result.error);
+ const nonce=(Utilities.getUuid()+Utilities.getUuid()).replace(/-/g,'');
+ if(!unifiedId_(nonce))throw Error('invalid projection nonce');
+ const issuedAt=Date.now(),challenge={nonce,issuedAt,binding:c.projectionWitness.binding,row:result.row,used:false},raw=JSON.stringify(challenge);
+ try{p.setProperty(PROJECTION_CHALLENGE_,raw);}catch(_){}
+ return p.getProperty(PROJECTION_CHALLENGE_)===raw?json_({ok:true,nonce,issuedAt,...result.row}):unifiedError_('projection challenge unconfirmed');
+}
+function unifiedProjectionVerify_(p,c,models,body,m){
+ const result=unifiedProjectionRow_(models,body,m);
+ if(result.error)return result.error;
+ const challenge=JSON.parse(p.getProperty(PROJECTION_CHALLENGE_)||'null'),now=Date.now(),w=c.projectionWitness;
+ if(!unifiedExact_(challenge,['nonce','issuedAt','binding','row','used'])||!unifiedId_(challenge.nonce)||!unifiedCounter_(challenge.issuedAt)||challenge.issuedAt>now||now-challenge.issuedAt>=productionMaxAge_||challenge.binding!==w.binding||challenge.used!==false||!unifiedSame_(challenge.row,result.row))return 'projection challenge unavailable';
+ const sameCheckpoint=(a,b)=>productionCheckpoint_(a)&&a.seq===b.seq&&a.digest===b.digest;
+ if(!witnessAttestation_(w.witness,challenge,body.attestation,now,'projection',payload=>
+  unifiedExact_(payload,projectionProofKeys_)&&projectionIdentityKeys_.every(k=>payload[k]===w.identity[k])&&
+  sameCheckpoint(payload.previous,result.row.previous)&&sameCheckpoint(payload.checkpoint,result.row.checkpoint)&&payload.opId===result.row.opId))return 'projection attestation rejected';
+ // Consume before performing pointer CAS, under the same ScriptLock. A lost
+ // acknowledgement/crash may require a FRESH signed nonce for the same row;
+ // the existing immutable receipt makes a post-commit retry idempotent.
+ const used=JSON.stringify({...challenge,used:true});
+ try{p.setProperty(PROJECTION_CHALLENGE_,used);}catch(_){}
+ return p.getProperty(PROJECTION_CHALLENGE_)===used?null:'projection challenge consume unconfirmed';
 }

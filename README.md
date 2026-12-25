@@ -412,3 +412,74 @@ expired challenge and ambiguous unconfirmed write do not authorize anything.
 A success is `{ok:true,verified:true,mode:"frozen",activationAllowed:false,
 generation,owner,checkpoint}`: it is a verification result, not permission
 to serve canonical writes. On lost response, use a fresh challenge.
+
+### Synthetic witnessed GAS projection (local VM only)
+
+The optional projection witness boundary is only executable in the synthetic
+VM whose fake Script ID is exactly `synthetic-stage`; it cannot run on an
+actual Apps Script project. It requires the existing private isolated-stage
+fence and a fresh owner/genesis-bound fixture, with:
+
+- `UNIFIED_PROJECTION_WITNESS_TEST=true`
+- `UNIFIED_PROJECTION_WITNESS_IDENTITY`: exact
+  `{scope,generation,owner,hostDigest,writerDirectoryDigest,proofDigest}`,
+  matching configured TRANSPORT_SCOPE, generation and claimed owner.
+- `UNIFIED_PROJECTION_WITNESS_JWK`: the independently pinned RSA public key
+  (same exact pin/canonical format as production admission).
+- `UNIFIED_PROJECTION_WITNESS_GENESIS`: the expected canonical genesis digest.
+
+Before claiming, the distributor must use authenticated read-only
+`journal_projection_probe` (generation, internal key, exact owner). Only
+a complete private dedicated fixture returns
+`{ok:true,mode:"staging-synthetic-witnessed",generation,owner,genesisDigest}`;
+ordinary or inconsistent endpoints cannot create a claim through this call.
+
+An internal immutable `UNIFIED_PROJECTION_WITNESS_BINDING` is verified and
+persisted before the owner claim, binding this identity, genesis, key, private
+folder and synthetic script. An already initialized ordinary stage cannot be
+adopted, a different owner cannot claim, malformed or removed settings fail
+closed, and witness mode never falls back to ordinary staging. Journal
+read/init/seal advertise `staging-synthetic-witnessed`; legacy staging's
+existing mode and projection requests are unchanged if all witness properties
+are absent. The ordinary staging/rehearsal/production routes are separate.
+Production activation remains refused, and no production setting is
+introduced by this synthetic-only fixture.
+
+The internal `journal_projection_challenge` request takes the usual
+generation, key, exact owner, and `op,receipt,digest`. Under ScriptLock the
+actual canonical model is applied against the current confirmed manifest;
+its receipt and checkpoint are verified, and the original predecessor
+checkpoint is derived from the accepted chain (including for exact
+duplicates). Only then does it issue and persist a fresh nonce, returning
+`{ok:true,nonce,issuedAt,previous,checkpoint,opId}`. Checkpoints are exact
+`{seq,digest}`, with checkpoint.seq = previous.seq + 1.
+
+An independent witness must durably retain its accepted CAS rows and perform
+a **read-only membership check** for the requested original row, even when
+its current high-water is further ahead. Its `attest_projection` response
+is a compact RS256 JWS with the same protected header/pinned key and canonical
+encoding as production admission, and payload exactly:
+
+`{version:1,purpose:"projection",audience:"whiteboard-production",
+nonce,iat,exp,scope,generation,owner,hostDigest,writerDirectoryDigest,proofDigest,
+previous,checkpoint,opId}`.
+
+The request `journal_project` carries the original op, receipt, digest and
+this fresh `attestation`. GAS checks canonical signature, freshness,
+identity, challenge row, current model/CAS, exact receipt and original
+checkpoint under the same ScriptLock. It consumes the one-use nonce by
+exact durable write readback **before** committing the confirmed manifest
+pointer. Missing/changed/expired proof, competing op or unconfirmed nonce
+consumption leave confirmed head unchanged. A nonce consumed before a
+failed manifest commit is deliberately not reusable: obtain a new GAS
+challenge and fresh witness membership proof for the same operation. A
+post-commit lost response is recovered by an exact duplicate with a fresh
+challenge; the canonical receipt prevents a second head advance. Pending
+fallback intent remains provisional until this witnessed projection succeeds.
+
+The synthetic fixture tests actual GAS doPost and generated RSA verifier,
+with local signing keys and in-memory Apps Script services only. A valid
+signature proves possession of the pinned key, not that a real independent
+witness has durable membership records; the independent witness service
+and true production admission/high-water operations are separately required.
+Do not configure these test properties on a real project.
