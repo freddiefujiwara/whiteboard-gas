@@ -19,7 +19,7 @@ function unifiedConfig_(p){
  const generation=p.getProperty('UNIFIED_JOURNAL_GENERATION'),key=p.getProperty('UNIFIED_JOURNAL_KEY'),folderId=p.getProperty('UNIFIED_JOURNAL_FOLDER_ID');
  if(!unifiedId_(generation)||typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY'].some(k=>key===p.getProperty(k))||
     !folderId||folderId===p.getProperty(HISTORY_FOLDER_KEY_)||folderId===p.getProperty('BOARD_JSON_FILE_ID'))return null;
- return {generation,key,folderId};
+ return {generation,key,folderId,mode:unifiedCutoverConfigured_(p)?'staging-cutover-rehearsal':'staging-isolated'};
 }
 function unifiedAuth_(p,c,body){
  if(!c||body.generation!==c.generation)return false;
@@ -133,7 +133,7 @@ function unifiedDisplay_(m,models){
 }
 function unifiedRead_(m,models,c,internal,claim,owner){
  const d=unifiedDisplay_(m,models);
- return json_({ok:true,generation:c.generation,authority:'distributor',mode:'staging-isolated',...d,...(internal?{pending:m.ledger.pending,claimed:Boolean(claim?.owner),claimedOwner:claim?.owner&&claim.owner===owner?owner:null}:{})});
+ return json_({ok:true,generation:c.generation,authority:'distributor',mode:c.mode,...d,...(internal?{pending:m.ledger.pending,claimed:Boolean(claim?.owner),claimedOwner:claim?.owner&&claim.owner===owner?owner:null}:{})});
 }
 function unifiedInit_(p,c,models,body,existing,claim){
  const r=models.journal.initialize(body.snapshot);
@@ -245,6 +245,96 @@ function unifiedUpload_(p,c,models,body,m,claim){
  if(!r.ok||r.envelope.state.generation!==c.generation||r.envelope.digest!==expectedDigest)return unifiedError_('invalid bootstrap snapshot');
  return unifiedInit_(p,c,models,{snapshot,owner},null,claim);
 }
+// Executable isolated-stage cutover rehearsal. Production authorization is
+// intentionally impossible here; management proofs are synthetic trusted
+// configuration, not evidence that an actual production writer stopped.
+const UNIFIED_CUTOVER_STATE_='UNIFIED_CUTOVER_STATE';
+const UNIFIED_CUTOVER_ENABLE_='UNIFIED_CUTOVER_REHEARSAL';
+const UNIFIED_CUTOVER_PROOF_='UNIFIED_CUTOVER_PROOF';
+const unifiedCutoverPhases_=['legacy','prepared','fenced','active'];
+const unifiedCutoverFlags_=['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts'];
+const unifiedCutoverQueues_=['inFlight','legacyOutbox','gasPending','deviceDrafts','unifiedPending'];
+function unifiedCutoverContext_(p,c){
+ if(!c||p.getProperty(UNIFIED_CUTOVER_ENABLE_)!=='true')throw Error('cutover forbidden');
+ const proof=JSON.parse(p.getProperty(UNIFIED_CUTOVER_PROOF_));
+ if(!unifiedExact_(proof,['generation','owner','legacyRevisionBase','stableIdAware','writerDirectoryDigest','captures','externalCheckpoint','distributorCheckpoint','queues',...unifiedCutoverFlags_])||
+   proof.generation!==c.generation||!unifiedOwner_(proof.owner)||!unifiedCounter_(proof.legacyRevisionBase)||proof.legacyRevisionBase<1||proof.legacyRevisionBase>=9999999999999||proof.stableIdAware!==true||!unifiedId_(proof.writerDirectoryDigest)||
+   !unifiedCutoverFlags_.every(k=>proof[k]===true)||!unifiedExact_(proof.queues,unifiedCutoverQueues_)||!unifiedCutoverQueues_.every(k=>proof.queues[k]===0))throw Error('cutover proof invalid');
+ const head=proof.externalCheckpoint;
+ if(!unifiedExact_(head,['generation','owner','seq','digest'])||head.generation!==c.generation||head.owner!==proof.owner||head.seq!==0||!unifiedId_(head.digest)||
+   !unifiedSame_(head,proof.distributorCheckpoint)||!Array.isArray(proof.captures)||proof.captures.length!==2||
+   !proof.captures.every(x=>unifiedExact_(x,['complete','legacyDigest','canonicalDigest'])&&x.complete===true&&unifiedId_(x.legacyDigest)&&x.canonicalDigest===head.digest)||proof.captures[0].legacyDigest!==proof.captures[1].legacyDigest)throw Error('cutover proof invalid');
+ const proofDigest=historyId_(proof),raw=p.getProperty(UNIFIED_CUTOVER_STATE_);
+ if(raw==null&&p.getProperty(UNIFIED_POINTER_)!=null)throw Error('cutover state missing');
+ const state=raw==null?{generation:c.generation,owner:proof.owner,proofDigest,phase:'legacy'}:JSON.parse(raw);
+ if(!unifiedExact_(state,['generation','owner','proofDigest','phase'])||state.generation!==c.generation||state.owner!==proof.owner||state.proofDigest!==proofDigest||!unifiedCutoverPhases_.includes(state.phase))throw Error('cutover state invalid');
+ unifiedFolder_(c);
+ // Actual GAS pending must also be empty, beyond the configured rehearsal proof.
+ const oldPending=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
+ if(oldPending?.fileId)throw Error('legacy pending not drained');
+ return {proof,proofDigest,state};
+}
+function unifiedCutoverHead_(x,c,m,claim,models,genesisOnly=false){
+ if(claim?.owner!==x.proof.owner||!m||m.genesisDigest!==x.proof.externalCheckpoint.digest)throw Error('cutover authority mismatch');
+ if(genesisOnly){
+  const plan=WhiteboardUnified.createCutoverContract(models.journal).dryRun({...x.proof,mode:'synthetic-dry-run',phase:'fenced',generation:c.generation,expectedOwner:x.proof.owner,claimedOwner:claim.owner,confirmed:m.ledger.confirmed});
+  if(!plan.ok||m.ledger.pending.length)throw Error('cutover genesis mismatch');
+ }
+}
+function unifiedCutoverResponse_(c,x,claim){
+ const {proof,proofDigest,state}=x;
+ return json_({ok:true,mode:'staging-cutover-rehearsal',activationAllowed:false,phase:state.phase,generation:c.generation,expectedOwner:proof.owner,claimedOwner:claim.owner,
+  legacyCaptureDigest:proof.captures[0].legacyDigest,genesisDigest:proof.externalCheckpoint.digest,legacyRevisionBase:proof.legacyRevisionBase,writerDirectoryDigest:proof.writerDirectoryDigest,proofDigest,
+  ...Object.fromEntries(unifiedCutoverFlags_.map(k=>[k,proof[k]])),queues:proof.queues,externalCheckpoint:proof.externalCheckpoint,distributorCheckpoint:proof.distributorCheckpoint});
+}
+function unifiedCutoverAction_(p,c,x,body,m,claim,models){
+ if(body.owner!==x.proof.owner||claim?.owner!==body.owner)return unifiedError_('cutover owner required');
+ if(x.state.phase==='active')unifiedCutoverHead_(x,c,m,claim,models);
+ if(body.action==='journal_cutover_read')return unifiedCutoverResponse_(c,x,claim);
+ const {expectedPhase,targetPhase,expectedProofDigest}=body;
+ if(expectedProofDigest!==x.proofDigest)return unifiedError_('cutover proof conflict');
+ const index=unifiedCutoverPhases_.indexOf(expectedPhase);
+ if(index<0||index===unifiedCutoverPhases_.length-1||unifiedCutoverPhases_[index+1]!==targetPhase)return unifiedError_('invalid cutover transition');
+ // Exact retry is harmless, but no rewind, phase skipping or different proof.
+ if(x.state.phase===targetPhase)return unifiedCutoverResponse_(c,x,claim);
+ if(x.state.phase!==expectedPhase)return unifiedError_('cutover phase conflict');
+ if(targetPhase==='active')unifiedCutoverHead_(x,c,m,claim,models,true);
+ const state={...x.state,phase:targetPhase},raw=JSON.stringify(state);
+ try{p.setProperty(UNIFIED_CUTOVER_STATE_,raw);}catch(_){}
+ return p.getProperty(UNIFIED_CUTOVER_STATE_)===raw?unifiedCutoverResponse_(c,{...x,state},claim):unifiedError_('cutover commit unconfirmed');
+}
+function unifiedCutoverReadLocked_(p,body,legacy,anonymous=false){
+ try{
+  // The caller already checked auth, but a queued read must not retain an
+  // expired credential across the lock boundary. Anonymous is only doGet.
+  if(anonymous){if(p.getProperty('REQUIRE_LOGIN')==='true')return unifiedError_('login required');}
+  else{const token=p.getProperty(body.action==='read'?'MAGIC_TOKEN':'VIEW_TOKEN');if(!token||(body.action!=='read'&&token.length<32)||body.token!==token)return unifiedError_('forbidden');}
+  const c=unifiedConfig_(p),x=unifiedCutoverContext_(p,c);
+  if(x.state.phase!=='active')return legacy();
+  const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
+  unifiedCutoverHead_(x,c,m,claim,models);
+  const proof=x.proof;
+  return json_(WhiteboardUnified.createCutoverContract(models.journal).legacyRead({mode:'synthetic-dry-run',phase:'active',authorized:true,stableIdAware:proof.stableIdAware,generation:c.generation,expectedOwner:proof.owner,claimedOwner:claim.owner,legacyRevisionBase:proof.legacyRevisionBase,confirmed:m.ledger.confirmed,now:Date.now()},body));
+ }catch(_){return unifiedError_('cutover read unavailable');}
+}
+function unifiedCutoverRead_(p,body,legacy,anonymous){
+ const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return unifiedError_('busy');
+ try{return unifiedCutoverReadLocked_(p,body,legacy,anonymous);}finally{lock.releaseLock();}
+}
+function unifiedCutoverGate_(p,c,body,m,claim,models){
+ const x=unifiedCutoverContext_(p,c),action=body.action,phase=x.state.phase;
+ if(action==='journal_cutover_read'||action==='journal_cutover_transition')return unifiedCutoverAction_(p,c,x,body,m,claim,models);
+ if(action==='journal_release')return unifiedError_('cutover release forbidden');
+ if(action==='journal_claim'&&body.owner!==x.proof.owner)return unifiedError_('cutover owner required');
+ if((action==='journal_init'||unifiedBootstrapAction_(action))&&phase!=='fenced')return unifiedError_('cutover bootstrap requires fenced phase');
+ if(action==='journal_init'||unifiedBootstrapAction_(action)){
+  const digest=action==='journal_init'?models.journal.initialize(body.snapshot).envelope?.digest:body.expectedDigest;
+  if(digest!==x.proof.externalCheckpoint.digest)return unifiedError_('cutover genesis mismatch');
+ }
+ if(['journal_project','journal_pending_accept','journal_pending_read'].includes(action)&&phase!=='active')return unifiedError_('cutover not active');
+ if(phase==='active')unifiedCutoverHead_(x,c,m,claim,models);
+ return null;
+}
 function unifiedJournal_(p,body){
  const c=unifiedConfig_(p);
  if(!unifiedAuth_(p,c,body))return unifiedError_('unified forbidden');
@@ -255,6 +345,7 @@ function unifiedJournal_(p,body){
   const live=unifiedConfig_(p);
   if(!unifiedSame_(live,c)||!unifiedAuth_(p,live,body))return unifiedError_('unified forbidden');
   const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
+  if(unifiedCutoverConfigured_(p)){const refused=unifiedCutoverGate_(p,c,body,m,claim,models);if(refused)return refused;}
   if(body.action==='journal_claim')return unifiedClaim_(p,c,body,m,claim);
   if(body.action==='journal_release')return unifiedRelease_(p,c,body,m,claim);
   if(m&&!claim)return unifiedError_('writer claim missing');

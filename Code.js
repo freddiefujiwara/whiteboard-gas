@@ -192,22 +192,29 @@ function magic_(p,id,body){
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 
+// Explicit rehearsal configuration is fail-closed; completely absent
+// settings preserve the ordinary legacy and staging runtime.
+const unifiedCutoverConfigured_=p=>['UNIFIED_CUTOVER_REHEARSAL','UNIFIED_CUTOVER_STATE','UNIFIED_CUTOVER_PROOF'].some(k=>p.getProperty(k)!=null);
+const legacyCutoverRead_=(p,body,old,anonymous=false)=>unifiedCutoverConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):old();
+const legacyCutoverReadLocked_=(p,body,old)=>unifiedCutoverConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):old();
 function doGet(e) {
  try {
   const {p,id}=config_();
   // The retired management page must not fall through to the board GET.
   if(e?.parameter?.page==='magic')return json_({ok:false,error:'not found'});
   if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});
-  const cur=loadBoard_(p,id);
-  if(e?.parameter?.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
-  return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
+  return legacyCutoverRead_(p,{action:'read_view',after:e?.parameter?.after},()=>{
+   const cur=loadBoard_(p,id);
+   if(e?.parameter?.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
+   return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
+  },true);
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
 }
 // A caller may pass the fast pre-lock check while waiting for the
 // same ScriptLock that an operator uses to fence the old writer. Every
 // board mutation rechecks this predicate after acquiring its own lock.
 function legacyWriterFenced_(p){
- return p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
+ return unifiedCutoverConfigured_(p)||p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
 }
 function doPost(e) {
  let lock; try {
@@ -218,14 +225,16 @@ function doPost(e) {
   if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='logout_session')return logout_(p,body.sessionToken);
   if(['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke'].includes(body?.action))return magicAdmin_(p,body);
-  if(body?.action==='read'){const m=p.getProperty('MAGIC_TOKEN');if(!m||body.token!==m)return json_({ok:false,error:'forbidden'});const cur=loadBoard_(p,id);return json_({ok:true,rev:cur.rev,board:cur.board});}
+  if(body?.action==='read'){const m=p.getProperty('MAGIC_TOKEN');if(!m||body.token!==m)return json_({ok:false,error:'forbidden'});return legacyCutoverRead_(p,body,()=>{const cur=loadBoard_(p,id);return json_({ok:true,rev:cur.rev,board:cur.board});});}
   if(body?.action==='auth'){try{return auth_(p,id,body);}catch(err){return json_({ok:false,error:String(err&&err.message||err)});}}
   if(body?.action==='read_view'){
    const viewToken=p.getProperty('VIEW_TOKEN');
    if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});
-   const cur=loadBoard_(p,id);
-   if(body.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
-   return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
+   return legacyCutoverRead_(p,body,()=>{
+    const cur=loadBoard_(p,id);
+    if(body.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
+    return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
+   });
   }
   // Isolated staging fence: old board mutation routes must not compete.
   // Disabled deployments preserve their existing API exactly.
@@ -359,12 +368,12 @@ function history_(p,body){
   const recoveryKey=p.getProperty('HISTORY_RESTORE_KEY')??writeKey;
   if(!recoveryKey||recoveryKey.length<32||recoveryKey===token||recoveryKey===magic||typeof body.key!=='string'||body.key!==recoveryKey)return json_({ok:false,error:'forbidden'});
  }
- if(body.action==='history_list'){
+ if(body.action==='history_list')return legacyCutoverRead_(p,body,()=>{
   const entries=historyIndex_(p).map(historyMeta_);
   if(body.knownIds===undefined)return json_({ok:true,entries});
   if(!Array.isArray(body.knownIds)||body.knownIds.length>HISTORY_LIMIT_||!body.knownIds.every(validHistoryId_))return json_({ok:false,error:'invalid ids'});
   return json_({ok:true,entries,deletedIds:body.knownIds.filter(id=>historyDeleted_(p,id))});
- }
+ });
  // Explicit recovery preview: never registers a board and never changes a
  // deletion marker. A concurrent change is checked again at restore time.
  if(body.action==='history_restore_info'){
@@ -388,7 +397,7 @@ function history_(p,body){
  }
  if(body.action==='history_get'){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  return historyRead_(p,body);
+  return legacyCutoverRead_(p,body,()=>historyRead_(p,body));
  }
  if(body.action==='history_update'){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
@@ -485,15 +494,16 @@ function fallback_(p,body){
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
   if(body.action!=='fallback_get'&&legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-  const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
-  if(body.action==='fallback_get'){
+  if(body.action==='fallback_get')return legacyCutoverReadLocked_(p,body,()=>{
+   const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
    if(!existing||!existing.fileId)return json_({ok:true,pending:null});
    const f=DriveApp.getFileById(existing.fileId);
    if(!historyPrivate_(f))throw Error('pending not private');
    const board=validate_(JSON.parse(f.getBlob().getDataAsString('UTF-8')));
    if(historyId_(board)!==existing.hash)throw Error('invalid pending');
    return json_({ok:true,pending:{postId:existing.postId,submittedAt:existing.submittedAt,board}});
-  }
+  });
+  const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
   if(typeof body.postId!=='string'||!/^[a-f0-9-]{36}$/i.test(body.postId))return json_({ok:false,error:'invalid post'});
   if(body.action==='fallback_ack'){
    if(!existing||existing.postId!==body.postId||!existing.fileId)return json_({ok:true,cleared:false});

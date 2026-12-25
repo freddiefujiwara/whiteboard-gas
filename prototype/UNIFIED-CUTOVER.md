@@ -1,6 +1,6 @@
 # Unified production cutover preparation (synthetic only)
 
-The only deployed-code change in this phase is a second, **under ScriptLock**
+The original preparation phase's deployed-code change is a second, **under ScriptLock**
 check of the *already-existing isolated staging fence* before any legacy
 board/history/fallback mutation. The fast pre-lock rejection remains;
 read-only legacy routes and all existing authorization, posting, key and
@@ -11,11 +11,12 @@ established before it acquires the lock. A future actual cutover must change
 its durable phase **under that same lock**; an operator manually editing
 properties while writers run is not an atomic transition.
 
-No production mode, transition endpoint, configuration switch, real
-migration, or production read routing is introduced by this PR. The existing
-isolated staging adapter remains staging-only. The pure
-`unified-cutover.mjs` module is excluded from Apps Script deployment via
-`.claspignore`; it cannot read keys, Properties, Drive, or external services.
+The initial preparation introduced no production mode. The subsequent
+executable isolated-stage rehearsal reuses this pure contract in the generated
+Apps Script bundle, with actual ScriptLock, authenticated phase CAS and
+confirmed legacy read routing. See README for the rehearsal contract. No real
+production mode or migration is enabled. The pure source itself cannot read
+keys, Properties, Drive or external services.
 
 ## Dry-run contract (not an admission decision)
 
@@ -73,8 +74,8 @@ unreachable generations after a verified retention/receipt policy.
 `legacyRead(fixture,body)` is a pure simulation available only for explicit
 synthetic **active** fixtures, verified confirmed head and same generation /
 owner, and `authorized:true`. The future adapter must actually enforce each
-existing route's authentication before selecting this projection. No real
-endpoint is wired here.
+existing route's authentication before selecting this projection. The subsequent isolated-stage rehearsal wires these projections under actual
+authentication and lock. No production endpoint is wired.
 
 - `read_view` and authenticated `read` derive the live board from the last
   **confirmed** record; compatibility revision is
