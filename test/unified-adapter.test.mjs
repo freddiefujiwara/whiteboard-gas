@@ -6,7 +6,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/unified-journal.mjs';
 
 const generation='a'.repeat(64),key='dedicated-unified-key'.repeat(2),token='viewer-token'.repeat(3);
-const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP';
+const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF';
 const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4000-8000-000000000002';
 const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
@@ -18,7 +18,7 @@ function fixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:fault.uploadSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:k===uploadKey?fault.uploadSet:fault.cutoverSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -403,4 +403,106 @@ test('bootstrap private upload references and tampered index fail closed; existi
  const g=fixture(),initial=ok(g.init()),same=uploadFixture(g);assert.equal(initial.confirmed.digest,same.expectedDigest);
  assert.equal(ok(same.begin()).sealed,true);
  err(g.post('journal_bootstrap_begin',{...same.metadata,expectedDigest:id(7)}),'journal already initialized');
+});
+
+function cutoverFixture(f=fixture(),records=[f.record(1,10),f.record(2,20)],tombstones=[]){
+ const snapshot=f.snapshot(records,tombstones),envelope=f.model.initialize(snapshot).envelope;
+ const head={generation,owner:ownerId,seq:0,digest:envelope.digest},capture={complete:true,legacyDigest:id(1000),canonicalDigest:envelope.digest};
+ const proof={generation,owner:ownerId,legacyRevisionBase:1000,stableIdAware:true,writerDirectoryDigest:id(2000),captures:[capture,capture],externalCheckpoint:head,distributorCheckpoint:head,queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0},
+  privateStorage:true,separateStorage:true,separateKey:true,legacyIngressClosed:true,legacyWriterStopped:true,mutationFenceInstalled:true,oldDeploymentsFenced:true,completeTombstones:true,completeQueues:true,completeDeviceDrafts:true};
+ f.values.UNIFIED_CUTOVER_REHEARSAL='true';f.values[cutoverProof]=JSON.stringify(proof);
+ const transition=(expectedPhase,targetPhase,extra={})=>f.post('journal_cutover_transition',{expectedPhase,targetPhase,expectedProofDigest:hash(proof),...extra});
+ const read=()=>f.post('journal_cutover_read');
+ return {f,snapshot,envelope,proof,transition,read};
+}
+test('actual doPost phase CAS, private proof, verified genesis, and confirmed-only read compatibility',()=>{
+ const {f,snapshot,envelope,proof,transition,read}=cutoverFixture();
+ err(read(),'cutover owner required');err(f.claim(otherOwner),'cutover owner required');ok(f.claim());
+ const initial=ok(read());assert.equal(initial.phase,'legacy');assert.equal(initial.activationAllowed,false);assert.equal(initial.mode,'staging-cutover-rehearsal');assert.equal(initial.proofDigest,hash(proof));assert.equal(initial.claimedOwner,ownerId);assert.equal(initial.writerDirectoryDigest,proof.writerDirectoryDigest);
+ err(f.post('journal_cutover_read',{}, {token}),'unified forbidden');
+ err(f.post('journal_init',{snapshot}),'cutover bootstrap requires fenced phase');
+ err(f.post('journal_pending_read',{}, {token}),'cutover not active');
+ err(transition('legacy','active'),'invalid cutover transition');
+ err(transition('legacy','prepared',{expectedProofDigest:id(3)}),'cutover proof conflict');
+ err(transition('prepared','fenced'),'cutover phase conflict');
+ assert.equal(ok(transition('legacy','prepared')).phase,'prepared');
+ assert.equal(ok(transition('legacy','prepared')).phase,'prepared');
+ assert.equal(ok(transition('prepared','fenced')).phase,'fenced');
+ err(transition('fenced','active'),'journal unavailable');
+ err(f.post('journal_init',{snapshot:f.snapshot()}),'cutover genesis mismatch');
+ err(f.post('journal_bootstrap_begin',{expectedDigest:id(8),totalChunks:1,totalChars:1}),'cutover genesis mismatch');
+ assert.equal(ok(f.post('journal_init',{snapshot})).mode,'staging-cutover-rehearsal');
+ assert.equal(ok(f.post('journal_read')).mode,'staging-cutover-rehearsal');
+ err(f.post('journal_project',{op:f.publish(envelope,3,'new'),receipt:{},digest:id(5)}),'cutover not active');
+ assert.equal(ok(transition('fenced','active')).phase,'active');
+ assert.equal(ok(transition('fenced','active')).phase,'active');
+ err(transition('active','legacy'),'invalid cutover transition');
+ err(f.post('journal_release',{expectedSeq:0,expectedDigest:envelope.digest}),'cutover release forbidden');
+ err(f.post('journal_init',{snapshot}),'cutover bootstrap requires fenced phase');
+ err(f.post('history_list',{}, {token:'bad'}),'forbidden');err(f.post('read_view',{}, {token:'bad'}),'forbidden');
+ const first=ok(f.post('read_view',{}, {token}));assert.equal(first.id,id(2));assert.equal(first.rev,'1001');
+ assert.equal(ok(f.context.doGet({parameter:{after:first.rev}})).unchanged,true);
+ const magic=f.values.MAGIC_TOKEN;assert.equal(ok(f.post('read',{}, {token:magic})).id,id(2));
+ const pending=ok(f.post('journal_pending_accept',{op:f.publish(envelope,3,'new draft'),expectedRevision:0},{token}));assert.equal(pending.pending,true);
+ assert.equal(ok(f.post('read_view',{}, {token})).id,id(2));assert.deepEqual(ok(f.post('fallback_get',{}, {token})),{ok:true,pending:null});
+ assert.equal(ok(f.post('history_get',{id:id(2),edit:true},{token})).editable,undefined);
+ const records=ok(f.post('history_list',{}, {token})).entries;assert.deepEqual(records.map(r=>r.id),[id(2),id(1)]);
+ const projected=ok(f.project(envelope,f.publish(envelope,3,'new draft')).response);assert.equal(projected.pendingCount,0);
+ const second=ok(f.post('read_view',{}, {token}));assert.equal(second.id,id(3));assert.equal(second.rev,'1002');
+ assert.equal(ok(read()).phase,'active');assert.equal(ok(read()).genesisDigest,envelope.digest);
+ err(f.post('write_view',{board:board('unsafe')},{token}),'legacy writer fenced');
+ err(f.post('history_delete',{id:id(2)},{token}),'legacy writer fenced');
+ assert.equal(f.values.board_meta,undefined);
+});
+test('cutover explicit settings/proof/owner and lock failures fail closed, no accidental old reads or mutations',()=>{
+ const {f,proof,transition,read,snapshot}=cutoverFixture();ok(f.claim());
+ for(const [k,v] of Object.entries({...Object.fromEntries(['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts','stableIdAware'].map(k=>[k,false])),generation:id(5),owner:'wrong',writerDirectoryDigest:'wrong',legacyRevisionBase:0,queues:{...proof.queues,gasPending:1},externalCheckpoint:{...proof.externalCheckpoint,seq:1},distributorCheckpoint:{...proof.distributorCheckpoint,digest:id(3)},captures:[proof.captures[0]]})){
+  f.values[cutoverProof]=JSON.stringify({...proof,[k]:v});err(read(),'journal unavailable');
+  err(f.post('history_list',{}, {token}),'cutover read unavailable');
+ }
+ f.values[cutoverProof]=JSON.stringify(proof);
+ f.values.whiteboard_pending_post=JSON.stringify({fileId:'old'});err(read(),'journal unavailable');delete f.values.whiteboard_pending_post;
+ f.values.UNIFIED_CUTOVER_REHEARSAL='false';err(read(),'journal unavailable');err(f.post('history_list',{}, {token}),'cutover read unavailable');f.values.UNIFIED_CUTOVER_REHEARSAL='true';
+ f.fault.busy=true;err(f.post('history_list',{}, {token}),'busy');delete f.fault.busy;
+ f.fault.cutoverSet='before';err(transition('legacy','prepared'),'cutover commit unconfirmed');assert.equal(ok(read()).phase,'legacy');
+ f.fault.cutoverSet='after';ok(transition('legacy','prepared'));ok(transition('prepared','fenced'));
+ // Rehearsal still allows legacy read-only inspection before activation.
+ assert.deepEqual(ok(f.post('history_list',{}, {token})).entries,[]);
+ ok(f.post('journal_init',{snapshot}));ok(transition('fenced','active'));
+ const raw=f.values[cutoverState];delete f.values[cutoverState];err(f.post('history_list',{}, {token}),'cutover read unavailable');f.values[cutoverState]=raw;
+ delete f.values[claimKey];err(f.post('history_list',{}, {token}),'cutover read unavailable');err(read(),'cutover owner required');
+ f.values.UNIFIED_JOURNAL_ENV='production';err(read(),'unified forbidden');err(f.post('history_list',{}, {token}),'cutover read unavailable');err(f.post('write_view',{board:board('no')},{token}),'legacy writer fenced');
+});
+test('cutover activation verifies actual snapshot, fences legacy queued writer and refuses disabled or corrupt authority',()=>{
+ const {f,proof,transition,snapshot}=cutoverFixture();ok(f.claim());ok(transition('legacy','prepared'));ok(transition('prepared','fenced'));ok(f.post('journal_init',{snapshot}));
+ // Simulated corrupted/truncated proof must not permit projection or activation.
+ const old=f.values[pointer];delete f.values[pointer];err(transition('fenced','active'),'journal unavailable');f.values[pointer]=old;
+ f.values[cutoverState]=JSON.stringify({...JSON.parse(f.values[cutoverState]),phase:'wrong'});err(transition('fenced','active'),'journal unavailable');
+ const g=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});g.fault.beforeLock=()=>{g.values.UNIFIED_CUTOVER_REHEARSAL='true';};err(g.post('write_view',{board:board('queued')},{token}),'legacy writer fenced');assert.equal(g.values.board_meta,undefined);
+ const h=cutoverFixture(fixture(),[],[{id:id(99),kind:'legacy',marker:'1'}]);ok(h.f.claim());ok(h.transition('legacy','prepared'));ok(h.transition('prepared','fenced'));ok(h.f.post('journal_init',{snapshot:h.snapshot}));ok(h.transition('fenced','active'));
+ const view=ok(h.f.post('read_view',{}, {token}));assert.equal(view.id,null);assert.equal(view.board,null);
+ assert.deepEqual(ok(h.f.post('history_list',{knownIds:[id(99)]},{token})).deletedIds,[id(99)]);
+});
+test('cutover requires settled real genesis, rechecks read authorization under lock',()=>{
+ const x=cutoverFixture(fixture(),[fixture().record(1,1100)]);ok(x.f.claim());ok(x.transition('legacy','prepared'));ok(x.transition('prepared','fenced'));ok(x.f.post('journal_init',{snapshot:x.snapshot}));
+ err(x.transition('fenced','active'),'journal unavailable');
+ const y=cutoverFixture();ok(y.f.claim());ok(y.transition('legacy','prepared'));ok(y.transition('prepared','fenced'));ok(y.f.post('journal_init',{snapshot:y.snapshot}));
+ const ptr=JSON.parse(y.f.values[pointer]),file=y.f.file(),old=file.raw,manifest=JSON.parse(old);
+ const op=y.f.publish(y.envelope,3,'pending'),result=y.f.context.unifiedModels_().fallback.accept(manifest.ledger,op,0);
+ assert.equal(result.ok,true);manifest.ledger=result.state;file.raw=JSON.stringify(manifest);y.f.values[pointer]=JSON.stringify({...ptr,digest:hash(manifest),revision:manifest.ledger.revision});
+ err(y.transition('fenced','active'),'journal unavailable');file.raw=old;y.f.values[pointer]=JSON.stringify(ptr);ok(y.transition('fenced','active'));
+ y.f.fault.beforeLock=()=>{y.f.values.VIEW_TOKEN='changed-view-token'.repeat(2);};err(y.f.post('read_view',{}, {token}),'forbidden');y.f.values.VIEW_TOKEN=token;delete y.f.fault.beforeLock;
+ y.f.fault.beforeLock=()=>{y.f.values.REQUIRE_LOGIN='true';};err(y.f.context.doGet({parameter:{}}),'login required');delete y.f.fault.beforeLock;delete y.f.values.REQUIRE_LOGIN;
+ y.f.fault.beforeLock=()=>{y.f.values.MAGIC_TOKEN='';};err(y.f.post('read',{}, {token:y.f.values.MAGIC_TOKEN}),'forbidden');
+ delete y.f.fault.beforeLock;y.f.values.MAGIC_TOKEN='old-magic-key'.repeat(3);
+ y.f.fault.beforeLock=()=>{delete y.f.values[cutoverProof];delete y.f.values[cutoverState];delete y.f.values.UNIFIED_CUTOVER_REHEARSAL;};err(y.f.post('history_list',{}, {token}),'cutover read unavailable');
+});
+test('fenced rehearsal accepts only matching chunked genesis; seal advertises distinct mode',()=>{
+ const x=cutoverFixture(),u=uploadFixture(x.f,x.snapshot.records);ok(x.f.claim());
+ err(u.begin(),'cutover bootstrap requires fenced phase');
+ ok(x.transition('legacy','prepared'));ok(x.transition('prepared','fenced'));
+ ok(u.begin());for(let i=0;i<u.chunks.length;i++)ok(u.chunk(i));
+ assert.equal(x.f.values[pointer],undefined);
+ const sealed=ok(u.seal());assert.equal(sealed.mode,'staging-cutover-rehearsal');assert.equal(sealed.confirmed.digest,x.envelope.digest);
+ assert.equal(ok(x.transition('fenced','active')).phase,'active');
 });

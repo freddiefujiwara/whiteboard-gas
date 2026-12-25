@@ -264,3 +264,77 @@ by exact pointer readback. Candidates and previous references are not
 deleted automatically. A different snapshot cannot replace a reserved one;
 operator-led recovery/garbage collection is separate, must examine durable
 references and claims, and is not authorized by an upload failure alone.
+
+### Executable cutover rehearsal (fresh private staging only)
+
+This is an opt-in **isolated staging** runtime, not production authorization.
+All three rehearsal properties absent preserves existing legacy and normal
+staging behavior. Explicit configuration that is incomplete, mismatched or
+corrupted fails closed. The existing stage script ID fence, separate internal
+key, private folder and generation remain required. Do not set these properties
+on existing production or an already initialized ordinary stage.
+
+The management-only `UNIFIED_CUTOVER_PROOF` Script Property is an immutable
+synthetic fixture (never a client-provided request body), with these exact
+fields:
+
+- `generation`, `owner` (UUID), `legacyRevisionBase` (positive integer below
+  the 13-digit ceiling), `stableIdAware:true`, and `writerDirectoryDigest`
+  (SHA-256 UTF-8 of JSON.stringify({generation,owner,directory}), where
+  directory is the canonical absolute path). The same-host distributor must
+  verify this binding; GAS cannot attest local filesystem ownership.
+- `captures`: two complete captures, each exactly
+  `{complete:true,legacyDigest,canonicalDigest}`, matching both digests.
+- `externalCheckpoint` and `distributorCheckpoint`: matching exact
+  `{generation,owner,seq:0,digest}`, where digest is the canonical genesis.
+- `queues`: exact zero counters `inFlight,legacyOutbox,gasPending,deviceDrafts,
+  unifiedPending`.
+- All ten boolean flags true: `privateStorage,separateStorage,separateKey,
+  legacyIngressClosed,legacyWriterStopped,mutationFenceInstalled,
+  oldDeploymentsFenced,completeTombstones,completeQueues,completeDeviceDrafts`.
+
+Set `UNIFIED_CUTOVER_REHEARSAL=true` only in that fresh synthetic stage.
+Configuration applies a legacy mutation fence immediately. Keep the normal
+stage gate and private storage. The exact proof owner preclaims with
+`journal_claim`; no other owner is accepted. With the dedicated journal key,
+generation and owner, `journal_cutover_read` returns the phase, proofDigest,
+genesis/legacy capture digest, owner, generation, revision base, writer
+directory digest, all ten
+flags, five queue counters and both checkpoints. Its mode (also returned by journal read/init/seal) is
+`staging-cutover-rehearsal`, and **activationAllowed is always false** for
+production purposes.
+
+`journal_cutover_transition` takes
+`{expectedPhase,targetPhase,expectedProofDigest}` in addition to that internal
+authentication. Under ScriptLock, it persists an exact CAS phase progression
+legacy → prepared → fenced → active. Exact transition retries are safe;
+skipping/rewinding phases, changing proof/owner/generation, missing state after
+bootstrap, unsettled legacy GAS pending and conflicting genesis are rejected.
+In fenced phase, bootstrap (single or chunked) must match the configured
+genesis. No project or viewer fallback intent before active. Actual activation
+requires a matching verified seq0 manifest, confirmed empty pending queue
+and exact owner and proof. Release is not supported in a rehearsal; owner
+loss is an operator recovery, never automatic transfer.
+
+Once active, existing authenticated `read`, `read_view`, `history_list`,
+`history_get`, `fallback_get`, and permitted anonymous GET are routed under
+ScriptLock to the **confirmed** journal only. Read authorization is rechecked
+after lock acquisition. The proof certifies reader capability; requests cannot
+assert it themselves. Stable IDs and the derived tail/empty state are
+preserved, legacy editable capability is not advertised, provisional pending
+content is never shown as confirmed, and fallback_get reports no legacy
+pending item. Corrupt/missing active claim, proof or manifest does not fall
+back to old figures. Legacy mutation calls are fenced before and after lock,
+while new canonical writer/fallback calls remain authority-checked.
+
+Production remains deliberately unsupported by this change. The synthetic
+proof is not trustworthy evidence of real operator approval, stopped old
+deployments, zero in-flight/device drafts, complete tombstones or a private
+external high-water witness. Actual production wiring needs a trusted
+management attestation source, independent rollback-resistant checkpoint
+including distributor operations not yet projected to GAS, compatible
+readers, fully fenced old ingress/deployments, verified migration capture,
+and separate explicit operational approval. Script Properties are trusted
+operator-controlled storage, not an anti-rollback mechanism: manual removal or
+replacement of all rehearsal state is outside the protocol. Preserve the
+manifest, phase and claim; no implicit recovery or garbage collection.
