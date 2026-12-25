@@ -79,11 +79,11 @@ History requires the existing 32+ character `VIEW_TOKEN`; there is no public his
 
 表示・投稿・鍵は同じ Google ログインと、同じ許可リスト（スクリプトプロパティ `OWNER_EMAILS`）を使います。個人アカウントも会社アカウントも、許可リストに入っていれば同じ形で鍵を管理できます。別管理の判定はありません。`auth` (`sessionVersion: 1`) で Google ID トークンを検証し、固定30日間のアプリセッションを発行します。共有リンクだけでは鍵を管理できません。鍵の操作には `sessionToken`、ログアウトには `logout_session` を使います。
 
-鍵画面そのものは GAS から配信します（`doGet` の `?page=magic`）。Pages 側の `/whiteboard/magic/` は、表示・投稿と共有しているログインセッションをフラグメントで渡して GAS の鍵画面へ移るだけなので、再ログインなしでシームレスに入れます。
+鍵画面は表示・投稿と同じ Pages の `/whiteboard/magic/` から配信します。画面内の管理操作は従来どおり GAS の認証済み `magic_admin_status`、`magic_admin_issue`、`magic_admin_rotate`、`magic_admin_revoke` API を使います。旧 GAS の `doGet?page=magic` は廃止済みで、JSON の `not found` を返します。
 
 新しい設定・登録や OAuth 同意は不要です。セッションのハッシュと期限・権限をアプリ内部で保存し、期限切れの記録は次のログインやログアウトで整理します。Google の ID トークンやセッションの生値は保存・記録しません。共有リンクと既存の配信用資格情報は従来どおりです。
 
-先に GAS をデプロイし、次に Pages をデプロイします。更新前の Pages に限り有効な Google ID トークンを直接確認する従来APIも使えますが、旧独自管理者トークンは受け付けません。
+旧 GAS 鍵画面の削除は、同一 origin の鍵画面を提供する Pages のデプロイ確認後に行います。以前の Pages 用に有効な Google ID トークンを直接確認する従来APIは引き続き利用できますが、旧独自管理者トークンは受け付けません。
 
 `JwtLibrary.js` は `npm ci && npm run build:gas` で再生成する配布用ファイルです。依存のライセンスは `LICENSE.node-forge` にあります。同梱するため、既存の GitHub Actions はマージ後に自動デプロイできます。手動の `clasp push` の前にも再生成とテストを実行してください。
 

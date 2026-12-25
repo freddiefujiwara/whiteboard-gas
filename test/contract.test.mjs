@@ -22,7 +22,7 @@ function create(extra={},opts={}){
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch,HtmlService:{XFrameOptionsMode:{ALLOWALL:'allowall'},createHtmlOutput:html=>({html,title:null,xframe:null,setTitle(t){this.title=t;return this;},setXFrameOptionsMode(m){this.xframe=m;return this;}})},ScriptApp:{getService:()=>({getUrl:()=>opts.serviceUrl===undefined?'https://script.google.com/macros/s/fixture/exec':opts.serviceUrl})}};
+ const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  context.Date=class extends Date{static now(){return now??Date.now();}};
  const c=vm.createContext(context);
@@ -330,21 +330,33 @@ test('key management uses the same allowlist as viewing and posting, with no dep
  assert.equal(session.ok,true);assert.equal(session.canManage,true);
  assert.equal(company.post({action,sessionToken:session.sessionToken}).ok,true);
 });
-test('the key screen is served from GAS with the shared header and no secrets',()=>{
- const s=authCreate();
- const page=s.getRaw({parameter:{page:'magic'}});
- assert.equal(page.title,'ホワイトボード マジックリンク管理');assert.equal(page.xframe,'allowall');
- assert.match(page.html,/height:42px/);assert.match(page.html,/aria-current="page"[^>]*>鍵</);
- assert.match(page.html,/href="https:\/\/freddiefujiwara\.com\/whiteboard\/">表示</);
- assert.match(page.html,/href="https:\/\/freddiefujiwara\.com\/whiteboard\/post\/">投稿</);
- assert.match(page.html,/magic_admin_status/);assert.match(page.html,/session/);
- assert.ok(!page.html.includes(s.store.MAGIC_TOKEN)&&!page.html.includes('owner@gmail.com')&&!page.html.includes('owner@example.invalid'));
- const custom=create({BOARD_PAGE_URL:'https://example.invalid/board/'},{serviceUrl:''});
- assert.match(custom.getRaw({parameter:{page:'magic'}}).html,/href="https:\/\/example\.invalid\/board\/">表示</);
- const invalid=create({BOARD_PAGE_URL:'javascript:alert(1)'});
- assert.match(invalid.getRaw({parameter:{page:'magic'}}).html,/freddiefujiwara\.com\/whiteboard\/">表示</);
- // Serving the page does not weaken the login gate for board data.
- assert.equal(create({REQUIRE_LOGIN:'true'}).get().error,'login required');
+test('retired GAS key page returns only not found; the owner management POST API remains intact',()=>{
+ for(const loginRequired of ['true','false']){
+  // Synthetic fixture only; a retired URL exposes no board, HTML or token
+  // even if anonymous board GET is deliberately enabled for this fixture.
+  const s=authCreate(authInfo,200,{REQUIRE_LOGIN:loginRequired}),before={...s.store};
+  const page=s.getRaw({parameter:{page:'magic'}});
+  assert.deepEqual(page,{ok:false,error:'not found'});
+  assert.deepEqual(s.store,before);assert.equal(s.reads(),0);
+  assert.doesNotMatch(JSON.stringify(page),/MAGIC_TOKEN|管理|<html|magic-token/);
+  if(loginRequired==='true')assert.equal(s.get().error,'login required');else assert.equal(s.get().ok,true);
+  // The same allowlisted Google session still controls the existing single
+  // link through the authenticated API, not through a server-served page.
+  const auth=s.post({action:'auth',sessionVersion:1,credential:credential()});
+  assert.equal(auth.ok,true);assert.equal(auth.canManage,true);
+  const sessionToken=auth.sessionToken,call=(action,fields={})=>s.post({action,sessionToken,...fields});
+  const old=s.store.MAGIC_TOKEN,newToken='a'.repeat(64),replacement='b'.repeat(64);
+  assert.equal(call('magic_admin_status').token,old);
+  assert.equal(s.post({action:'magic_admin_status',sessionToken:s.store.VIEW_TOKEN}).error,'forbidden');
+  assert.equal(call('magic_admin_rotate',{expectedToken:'stale',newToken}).error,'conflict');
+  assert.equal(call('magic_admin_rotate',{expectedToken:old,newToken}).token,newToken);
+  assert.equal(call('magic_admin_revoke',{expectedToken:newToken}).token,null);
+  assert.equal(call('magic_admin_issue',{expectedToken:null,newToken:replacement}).token,replacement);
+  assert.equal(call('magic_admin_status').expiresAt,auth.expiresAt);
+  assert.equal(s.post({action:'magic',token:replacement}).ok,true);
+  assert.equal(s.post({action:'magic',token:old}).error,'forbidden');
+  assert.deepEqual(s.getRaw({parameter:{page:'magic'}}),{ok:false,error:'not found'});
+ }
 });
 
 const login=p=>({action:'auth',sessionVersion:1,credential:p});
