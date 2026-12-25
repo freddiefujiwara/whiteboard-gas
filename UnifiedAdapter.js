@@ -14,11 +14,22 @@ function unifiedFence_(p){
  return p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&p.getProperty('UNIFIED_JOURNAL_ENV')==='staging'&&
   Boolean(p.getProperty('UNIFIED_JOURNAL_STAGING_SCRIPT_ID'))&&ScriptApp.getScriptId()===p.getProperty('UNIFIED_JOURNAL_STAGING_SCRIPT_ID');
 }
+const unifiedDeploymentId_=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{8,256}$/.test(x);
+function unifiedTwoSystemTarget_(p){
+ if(p.getProperty('UNIFIED_TWO_SYSTEM_PRODUCTION')!=='true'||p.getProperty('UNIFIED_JOURNAL_ENV')!=='production'||p.getProperty('UNIFIED_JOURNAL_ENABLED')!=='true'||
+    unifiedWitnessProductionConfigured_(p)||unifiedProjectionConfigured_(p)||p.getProperty('UNIFIED_CUTOVER_REHEARSAL')!=null||p.getProperty('UNIFIED_JOURNAL_STAGING_SCRIPT_ID')!=null)return null;
+ const scriptId=p.getProperty('UNIFIED_TWO_SYSTEM_SCRIPT_ID'),deploymentId=p.getProperty('UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID');
+ if(!unifiedDeploymentId_(scriptId)||!unifiedDeploymentId_(deploymentId)||ScriptApp.getScriptId()!==scriptId||
+    ScriptApp.getService().getUrl()!=='https://script.google.com/macros/s/'+deploymentId+'/exec')return null;
+ return {scriptId,deploymentId};
+}
 function unifiedConfig_(p){
- if(unifiedProductionConfigured_(p)||!unifiedFence_(p))return null;
+ const twoProduction=unifiedTwoSystemConfigured_(p),target=twoProduction?unifiedTwoSystemTarget_(p):null;
+ if(twoProduction?!target:unifiedProductionConfigured_(p)||!unifiedFence_(p))return null;
  const generation=p.getProperty('UNIFIED_JOURNAL_GENERATION'),key=p.getProperty('UNIFIED_JOURNAL_KEY'),folderId=p.getProperty('UNIFIED_JOURNAL_FOLDER_ID');
  if(!unifiedId_(generation)||typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY'].some(k=>key===p.getProperty(k))||
     !folderId||folderId===p.getProperty(HISTORY_FOLDER_KEY_)||folderId===p.getProperty('BOARD_JSON_FILE_ID'))return null;
+ if(target)return {generation,key,folderId,mode:'production-two-system',target};
  const c={generation,key,folderId,mode:unifiedCutoverConfigured_(p)?'staging-cutover-rehearsal':'staging-isolated'};
  if(unifiedProjectionConfigured_(p)){
   const witness=unifiedProjectionConfig_(p,c);
@@ -139,7 +150,7 @@ function unifiedDisplay_(m,models){
 }
 function unifiedRead_(m,models,c,internal,claim,owner){
  const d=unifiedDisplay_(m,models);
- return json_({ok:true,generation:c.generation,authority:'distributor',mode:c.mode,...d,...(internal?{pending:m.ledger.pending,claimed:Boolean(claim?.owner),claimedOwner:claim?.owner&&claim.owner===owner?owner:null}:{})});
+ return json_({ok:true,generation:c.generation,authority:'distributor',mode:(!internal&&c.target)?'unified':c.mode,...d,...(internal?{pending:m.ledger.pending,claimed:Boolean(claim?.owner),claimedOwner:claim?.owner&&claim.owner===owner?owner:null}:{})});
 }
 function unifiedInit_(p,c,models,body,existing,claim){
  const r=models.journal.initialize(body.snapshot);
@@ -261,12 +272,15 @@ const unifiedCutoverPhases_=['legacy','prepared','fenced','active'];
 const unifiedCutoverFlags_=['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts'];
 const unifiedCutoverQueues_=['inFlight','legacyOutbox','gasPending','deviceDrafts','unifiedPending'];
 function unifiedCutoverContext_(p,c){
- if(!c||p.getProperty(UNIFIED_CUTOVER_ENABLE_)!=='true')throw Error('cutover forbidden');
+ if(!c||(!c.target&&p.getProperty(UNIFIED_CUTOVER_ENABLE_)!=='true'))throw Error('cutover forbidden');
  const proof=JSON.parse(p.getProperty(UNIFIED_CUTOVER_PROOF_));
- if(!unifiedExact_(proof,['generation','owner','legacyRevisionBase','stableIdAware','writerDirectoryDigest','captures','externalCheckpoint','distributorCheckpoint','queues',...unifiedCutoverFlags_])||
-   proof.generation!==c.generation||!unifiedOwner_(proof.owner)||!unifiedCounter_(proof.legacyRevisionBase)||proof.legacyRevisionBase<1||proof.legacyRevisionBase>=9999999999999||proof.stableIdAware!==true||!unifiedId_(proof.writerDirectoryDigest)||
+ const two=proof?.policy==='two-system-async';
+ const checkpointFields=two?['policy','scope','gasCheckpoint',...(c.target?['scriptId','deploymentId']:[])]:['externalCheckpoint'];
+ if(!unifiedExact_(proof,['generation','owner','legacyRevisionBase','stableIdAware','writerDirectoryDigest','captures',...checkpointFields,'distributorCheckpoint','queues',...unifiedCutoverFlags_])||
+   (c.target&&(!two||proof.scriptId!==c.target.scriptId||proof.deploymentId!==c.target.deploymentId))||
+   (two&&(!unifiedId_(proof.scope)||proof.scope!==p.getProperty('TRANSPORT_SCOPE')))||proof.generation!==c.generation||!unifiedOwner_(proof.owner)||!unifiedCounter_(proof.legacyRevisionBase)||proof.legacyRevisionBase<1||proof.legacyRevisionBase>=9999999999999||proof.stableIdAware!==true||!unifiedId_(proof.writerDirectoryDigest)||
    !unifiedCutoverFlags_.every(k=>proof[k]===true)||!unifiedExact_(proof.queues,unifiedCutoverQueues_)||!unifiedCutoverQueues_.every(k=>proof.queues[k]===0))throw Error('cutover proof invalid');
- const head=proof.externalCheckpoint;
+ const head=two?proof.gasCheckpoint:proof.externalCheckpoint;
  if(!unifiedExact_(head,['generation','owner','seq','digest'])||head.generation!==c.generation||head.owner!==proof.owner||head.seq!==0||!unifiedId_(head.digest)||
    !unifiedSame_(head,proof.distributorCheckpoint)||!Array.isArray(proof.captures)||proof.captures.length!==2||
    !proof.captures.every(x=>unifiedExact_(x,['complete','legacyDigest','canonicalDigest'])&&x.complete===true&&unifiedId_(x.legacyDigest)&&x.canonicalDigest===head.digest)||proof.captures[0].legacyDigest!==proof.captures[1].legacyDigest)throw Error('cutover proof invalid');
@@ -278,10 +292,10 @@ function unifiedCutoverContext_(p,c){
  // Actual GAS pending must also be empty, beyond the configured rehearsal proof.
  const oldPending=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
  if(oldPending?.fileId)throw Error('legacy pending not drained');
- return {proof,proofDigest,state};
+ return {proof,proofDigest,state,genesis:head.digest};
 }
 function unifiedCutoverHead_(x,c,m,claim,models,genesisOnly=false){
- if(claim?.owner!==x.proof.owner||!m||m.genesisDigest!==x.proof.externalCheckpoint.digest)throw Error('cutover authority mismatch');
+ if(claim?.owner!==x.proof.owner||!m||m.genesisDigest!==x.genesis)throw Error('cutover authority mismatch');
  if(genesisOnly){
   const plan=WhiteboardUnified.createCutoverContract(models.journal).dryRun({...x.proof,mode:'synthetic-dry-run',phase:'fenced',generation:c.generation,expectedOwner:x.proof.owner,claimedOwner:claim.owner,confirmed:m.ledger.confirmed});
   if(!plan.ok||m.ledger.pending.length)throw Error('cutover genesis mismatch');
@@ -289,9 +303,9 @@ function unifiedCutoverHead_(x,c,m,claim,models,genesisOnly=false){
 }
 function unifiedCutoverResponse_(c,x,claim){
  const {proof,proofDigest,state}=x;
- return json_({ok:true,mode:'staging-cutover-rehearsal',activationAllowed:false,phase:state.phase,generation:c.generation,expectedOwner:proof.owner,claimedOwner:claim.owner,
-  legacyCaptureDigest:proof.captures[0].legacyDigest,genesisDigest:proof.externalCheckpoint.digest,legacyRevisionBase:proof.legacyRevisionBase,writerDirectoryDigest:proof.writerDirectoryDigest,proofDigest,
-  ...Object.fromEntries(unifiedCutoverFlags_.map(k=>[k,proof[k]])),queues:proof.queues,externalCheckpoint:proof.externalCheckpoint,distributorCheckpoint:proof.distributorCheckpoint});
+ return json_({ok:true,mode:c.mode,activationAllowed:false,phase:state.phase,generation:c.generation,expectedOwner:proof.owner,claimedOwner:claim.owner,
+  legacyCaptureDigest:proof.captures[0].legacyDigest,genesisDigest:x.genesis,legacyRevisionBase:proof.legacyRevisionBase,writerDirectoryDigest:proof.writerDirectoryDigest,proofDigest,
+  ...Object.fromEntries(unifiedCutoverFlags_.map(k=>[k,proof[k]])),queues:proof.queues,...(proof.policy==='two-system-async'?{policy:proof.policy,scope:proof.scope,gasCheckpoint:proof.gasCheckpoint,...(c.target?c.target:{})}:{externalCheckpoint:proof.externalCheckpoint}),distributorCheckpoint:proof.distributorCheckpoint});
 }
 function unifiedCutoverAction_(p,c,x,body,m,claim,models){
  if(body.owner!==x.proof.owner||claim?.owner!==body.owner)return unifiedError_('cutover owner required');
@@ -316,7 +330,7 @@ function unifiedCutoverReadLocked_(p,body,legacy,anonymous=false){
   if(anonymous){if(p.getProperty('REQUIRE_LOGIN')==='true')return unifiedError_('login required');}
   else{const token=p.getProperty(body.action==='read'?'MAGIC_TOKEN':'VIEW_TOKEN');if(!token||(body.action!=='read'&&token.length<32)||body.token!==token)return unifiedError_('forbidden');}
   const c=unifiedConfig_(p),x=unifiedCutoverContext_(p,c);
-  if(x.state.phase!=='active')return legacy();
+  if(x.state.phase!=='active')return c.target?unifiedError_('transport frozen'):legacy();
   const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
   unifiedCutoverHead_(x,c,m,claim,models);
   const proof=x.proof;
@@ -335,7 +349,7 @@ function unifiedCutoverGate_(p,c,body,m,claim,models){
  if((action==='journal_init'||unifiedBootstrapAction_(action))&&phase!=='fenced')return unifiedError_('cutover bootstrap requires fenced phase');
  if(action==='journal_init'||unifiedBootstrapAction_(action)){
   const digest=action==='journal_init'?models.journal.initialize(body.snapshot).envelope?.digest:body.expectedDigest;
-  if(digest!==x.proof.externalCheckpoint.digest)return unifiedError_('cutover genesis mismatch');
+  if(digest!==x.genesis)return unifiedError_('cutover genesis mismatch');
  }
  if(['journal_project','journal_pending_accept','journal_pending_read'].includes(action)&&phase!=='active')return unifiedError_('cutover not active');
  if(phase==='active')unifiedCutoverHead_(x,c,m,claim,models);
@@ -352,7 +366,7 @@ function unifiedJournal_(p,body){
   if(!unifiedSame_(live,c)||!unifiedAuth_(p,live,body))return unifiedError_('unified forbidden');
   const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
   if(body.action==='journal_projection_probe')return unifiedProjectionProbe_(c,body,m,claim);
-  if(unifiedCutoverConfigured_(p)){const refused=unifiedCutoverGate_(p,c,body,m,claim,models);if(refused)return refused;}
+  if(c.target||unifiedCutoverConfigured_(p)){const refused=unifiedCutoverGate_(p,c,body,m,claim,models);if(refused)return refused;}
   if(c.projectionWitness){const refused=unifiedProjectionGate_(p,c,body,m,claim,models);if(refused)return unifiedError_(refused);}
   if(body.action==='journal_claim')return unifiedClaim_(p,c,body,m,claim);
   if(body.action==='journal_release')return unifiedRelease_(p,c,body,m,claim);
@@ -392,13 +406,13 @@ function transportMode_(p,body){
   if(!token||token.length<32||body.token!==token)return unifiedError_('forbidden');
   if(!unifiedId_(scope))return unifiedError_('transport scope unavailable');
   const result=(mode,generation=null)=>json_({ok:true,mode,generation,scope});
-  if(unifiedProductionConfigured_(p))return result('frozen');
-  if(!unifiedCutoverConfigured_(p)&&!unifiedProjectionConfigured_(p)&&!unifiedFence_(p))return result('legacy');
+  if(unifiedProductionConfigured_(p)&&!unifiedTwoSystemConfigured_(p))return result('frozen');
+  if(!unifiedTwoSystemConfigured_(p)&&!unifiedCutoverConfigured_(p)&&!unifiedProjectionConfigured_(p)&&!unifiedFence_(p))return result('legacy');
   try{
    const c=unifiedConfig_(p);
    if(!c)return result('frozen');
    const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
-   if(unifiedCutoverConfigured_(p)){
+   if(c.target||unifiedCutoverConfigured_(p)){
     const x=unifiedCutoverContext_(p,c);
     if(x.state.phase!=='active')return result('frozen');
     unifiedCutoverHead_(x,c,m,claim,models);
@@ -435,7 +449,7 @@ function productionWitnessKey_(key){
  return {jwk,kid:historyId_(jwk)};
 }
 function productionConfig_(p){
- if(p.getProperty('UNIFIED_PRODUCTION_GATE')!=='true'||p.getProperty('UNIFIED_JOURNAL_ENV')!=='production'||p.getProperty('UNIFIED_JOURNAL_ENABLED')!=='true'||
+ if(unifiedTwoSystemConfigured_(p)||p.getProperty('UNIFIED_PRODUCTION_GATE')!=='true'||p.getProperty('UNIFIED_JOURNAL_ENV')!=='production'||p.getProperty('UNIFIED_JOURNAL_ENABLED')!=='true'||
     !p.getProperty('UNIFIED_PRODUCTION_SCRIPT_ID')||p.getProperty('UNIFIED_PRODUCTION_SCRIPT_ID')!==ScriptApp.getScriptId()||unifiedCutoverConfigured_(p))return null;
  const key=p.getProperty('UNIFIED_PRODUCTION_KEY'),scope=p.getProperty('TRANSPORT_SCOPE');
  if(typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY','UNIFIED_JOURNAL_KEY'].some(k=>key===p.getProperty(k)))return null;

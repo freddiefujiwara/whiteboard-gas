@@ -258,7 +258,9 @@ function createCutoverContract(journal){
   const captures=x.captures;
   if(!Array.isArray(captures)||captures.length!==2||!captures.every(c=>c?.complete===true&&ID(c.legacyDigest)&&c.canonicalDigest===x.confirmed.digest)||captures[0].legacyDigest!==captures[1].legacyDigest)return dryFail('complete repeated capture mismatch');
   const head=checkpoint(x);
-  if(!checkpointMatches(x.externalCheckpoint,head)||!checkpointMatches(x.distributorCheckpoint,head))return dryFail('checkpoint mismatch');
+  // Two-system rehearsal compares the GAS and distributor genesis, not a third witness.
+  const two=x.policy==='two-system-async';
+  if((x.policy!==undefined&&!two)||!checkpointMatches(two?x.gasCheckpoint:x.externalCheckpoint,head)||!checkpointMatches(x.distributorCheckpoint,head))return dryFail('checkpoint mismatch');
   return {ok:true,activationAllowed:false,phase:'fenced',proposedPhase:'active',checkpoint:head,legacyRevisionBase:x.legacyRevisionBase,latestId:latestId(x.confirmed)};
  }
  // Future read adapter's contract only. A caller must first verify actual

@@ -194,10 +194,12 @@ function magic_(p,id,body){
 
 // Explicit rehearsal configuration is fail-closed; completely absent
 // settings preserve the ordinary legacy and staging runtime.
-const unifiedProductionConfigured_=p=>['UNIFIED_PRODUCTION_GATE','UNIFIED_PRODUCTION_SCRIPT_ID','UNIFIED_PRODUCTION_KEY','UNIFIED_PRODUCTION_EXPECTED','UNIFIED_PRODUCTION_WITNESS_JWK','UNIFIED_PRODUCTION_CHALLENGE'].some(k=>p.getProperty(k)!=null)||(p.getProperty('UNIFIED_JOURNAL_ENV')==='production'&&p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true');
+const unifiedWitnessProductionConfigured_=p=>['UNIFIED_PRODUCTION_GATE','UNIFIED_PRODUCTION_SCRIPT_ID','UNIFIED_PRODUCTION_KEY','UNIFIED_PRODUCTION_EXPECTED','UNIFIED_PRODUCTION_WITNESS_JWK','UNIFIED_PRODUCTION_CHALLENGE'].some(k=>p.getProperty(k)!=null);
+const unifiedTwoSystemConfigured_=p=>['UNIFIED_TWO_SYSTEM_PRODUCTION','UNIFIED_TWO_SYSTEM_SCRIPT_ID','UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID'].some(k=>p.getProperty(k)!=null);
+const unifiedProductionConfigured_=p=>unifiedWitnessProductionConfigured_(p)||unifiedTwoSystemConfigured_(p)||(p.getProperty('UNIFIED_JOURNAL_ENV')==='production'&&p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true');
 const unifiedCutoverConfigured_=p=>['UNIFIED_CUTOVER_REHEARSAL','UNIFIED_CUTOVER_STATE','UNIFIED_CUTOVER_PROOF'].some(k=>p.getProperty(k)!=null);
-const legacyCutoverRead_=(p,body,old,anonymous=false)=>unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):old();
-const legacyCutoverReadLocked_=(p,body,old)=>unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):old();
+const legacyCutoverRead_=(p,body,old,anonymous=false)=>unifiedTwoSystemConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):old();
+const legacyCutoverReadLocked_=(p,body,old)=>unifiedTwoSystemConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):old();
 function doGet(e) {
  try {
   const {p,id}=config_();
