@@ -415,8 +415,13 @@ function history_(p,body){
  if(!byKey&&(!token||token.length<32||body.token!==token))return json_({ok:false,error:'forbidden'});
  // Recovery is a privileged bridge operation. A public/viewer/magic-link
  // credential alone cannot authorize removing an arbitrary tombstone.
- if((body.action==='history_restore_info'||body.action==='history_restore_live')&&
-    (!writeKey||writeKey.length<32||writeKey===token||writeKey===magic||typeof body.key!=='string'||body.key!==writeKey))return json_({ok:false,error:'forbidden'});
+ if(body.action==='history_restore_info'||body.action==='history_restore_live'){
+  // The distributor key may be different from the ordinary posting key.
+  // An explicitly configured recovery key is exclusive (even if invalid);
+  // use the legacy write key only when the new property is absent.
+  const recoveryKey=p.getProperty('HISTORY_RESTORE_KEY')??writeKey;
+  if(!recoveryKey||recoveryKey.length<32||recoveryKey===token||recoveryKey===magic||typeof body.key!=='string'||body.key!==recoveryKey)return json_({ok:false,error:'forbidden'});
+ }
  if(body.action==='history_list'){
   const entries=historyIndex_(p).map(historyMeta_);
   if(body.knownIds===undefined)return json_({ok:true,entries});

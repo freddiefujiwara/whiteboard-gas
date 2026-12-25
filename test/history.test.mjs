@@ -494,3 +494,37 @@ test('recovery requires a distinct private write key in addition to the valid vi
  const normal=s.post('history_put',{rev:'1',board:board('other')});assert.equal(normal.ok,true);
  assert.equal(s.post('history_update',{id:normal.entry.id,expectedContentId:normal.entry.id,board:board('other edited')}).ok,true);
 });
+
+test('dedicated server recovery key is exclusive, backward compatible, and does not authorize ordinary posting',()=>{
+ const magic='m'.repeat(40),postKey='p'.repeat(40),dedicated='d'.repeat(40),p=prepareParams('dedicated restore');
+ const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:dedicated,MAGIC_TOKEN:magic}});
+ const markerKey='whiteboard_history_deleted_'+p.id;s.values[markerKey]='1';
+ for(const action of ['history_restore_info','history_restore_live']){
+  const payload={...p,expectedTombstone:'1'};
+  for(const key of [undefined,null,postKey,magic,token,'wrong']){
+   assert.equal(s.post(action,{...payload,key}).error,'forbidden');
+  }
+  assert.equal(s.post(action,{...payload,key:dedicated},'wrong').error,'forbidden');
+  for(const configured of ['', 'short', token, magic]){
+   s.values.HISTORY_RESTORE_KEY=configured;
+   // A configured but unusable property must not permit the legacy key.
+   assert.equal(s.post(action,{...payload,key:postKey}).error,'forbidden');
+   assert.equal(s.post(action,{...payload,key:configured}).error,'forbidden');
+  }
+  s.values.HISTORY_RESTORE_KEY=dedicated;
+  assert.equal(s.values[markerKey],'1');assert.equal(s.allocated(),0);
+ }
+ assert.deepEqual(s.post('history_restore_info',{id:p.id,key:dedicated}),{ok:true,tombstone:'1'});
+ // The dedicated key alone is not a general insertion/posting credential.
+ assert.equal(s.post('insert_history',{board:board('unauthorized insert'),key:dedicated},'wrong').error,'forbidden');
+ assert.equal(s.post('insert_history',{board:board('legacy authorized insert'),key:postKey},'wrong').ok,true);
+ // Recovery still works when ordinary posting key is not configured.
+ delete s.values.BOARD_WRITE_KEY;
+ assert.equal(s.post('history_restore_live',{...p,key:dedicated,expectedTombstone:'1'}).ok,true);
+ assert.equal(s.values[markerKey],'');
+ // Null models an absent Apps Script property; legacy configured key remains supported.
+ const legacy=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:null,MAGIC_TOKEN:magic}});
+ legacy.values[markerKey]='1';
+ assert.deepEqual(legacy.post('history_restore_info',{id:p.id,key:postKey}),{ok:true,tombstone:'1'});
+ assert.equal(legacy.post('history_restore_live',{...p,key:postKey,expectedTombstone:'1'}).ok,true);
+});
