@@ -203,6 +203,12 @@ function doGet(e) {
   return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
 }
+// A caller may pass the fast pre-lock check while waiting for the
+// same ScriptLock that an operator uses to fence the old writer. Every
+// board mutation rechecks this predicate after acquiring its own lock.
+function legacyWriterFenced_(p){
+ return p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
+}
 function doPost(e) {
  let lock; try {
   const {p,id}=config_(), raw=e?.postData?.contents;
@@ -223,12 +229,13 @@ function doPost(e) {
   }
   // Isolated staging fence: old board mutation routes must not compete.
   // Disabled deployments preserve their existing API exactly.
-  if(p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p)&&!['history_list','history_get','fallback_get','render_timing'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
+  if(legacyWriterFenced_(p)&&!['history_list','history_get','fallback_get','render_timing'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
   if(body?.action==='write_view'){
    const viewToken=p.getProperty('VIEW_TOKEN');
    if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});
    const board=validate_(body.board);
    lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
    const rev=String(Date.now());
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
@@ -240,6 +247,7 @@ function doPost(e) {
   if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
   const board=validate_(body.board);
   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
+  if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
   const cur=loadBoard_(p,id);
   if(body.rev!==undefined&&(typeof body.rev!=='string'||body.rev!==cur.rev))return json_({ok:false,error:'conflict'});
   const rev=String(Date.now());
@@ -368,6 +376,7 @@ function history_(p,body){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
   const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   try{
+   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
    if(historyDeleted_(p,body.id))return json_({ok:true,deleted:true});
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    // Also allow a local-only figure that has not yet been archived.
@@ -387,6 +396,7 @@ function history_(p,body){
   const board=validate_(body.board);
   const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   try{
+   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
    if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    if(!entry)return json_({ok:false,error:'not found'});
@@ -414,6 +424,7 @@ function history_(p,body){
  const entry={id,rev:inserting?'0':body.rev,...(inserting||body.inserted===true?{inserted:true}:{})};
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
+  if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
   // Edit admission is opt-in and never evicts other figures, even if the
   // archive fills between the distributor's read and this locked operation.
   if(preparing||restoring){
@@ -473,6 +484,7 @@ function fallback_(p,body){
  if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
+  if(body.action!=='fallback_get'&&legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
   const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
   if(body.action==='fallback_get'){
    if(!existing||!existing.fileId)return json_({ok:true,pending:null});
