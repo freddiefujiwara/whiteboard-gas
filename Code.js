@@ -243,7 +243,10 @@ function doPost(e) {
   }
   // Isolated staging fence: old board mutation routes must not compete.
   // Disabled deployments preserve their existing API exactly.
-  if(legacyWriterFenced_(p)&&!['history_list','history_get','fallback_get','render_timing'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
+  // Reject retired telemetry explicitly, including requests carrying an old
+  // write key. Never let it fall through to the legacy board writer.
+  if(body?.action==='render_timing')return json_({ok:false,error:'render timing retired'});
+  if(legacyWriterFenced_(p)&&!['history_list','history_get','fallback_get'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
   if(body?.action==='write_view'){
    const viewToken=p.getProperty('VIEW_TOKEN');
    if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});
@@ -256,7 +259,6 @@ function doPost(e) {
   }
   if(['history_list','history_get','history_put','history_delete','history_update','history_prepare_edit','history_restore_info','history_restore_live','insert_history'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
-  if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
   if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
   const board=validate_(body.board);
@@ -268,34 +270,6 @@ function doPost(e) {
   saveBoard_(p,rev,board);
   return json_({ok:true,rev});
  } catch (_) {return json_({ok:false,error:'invalid request'});}finally{if(lock?.hasLock())lock.releaseLock();}
-}
-
-const RENDER_TIMING_COLUMNS_=['revision','json_saved_at','request_started_at','received_at','rendered_at','save_to_receive_ms','receive_to_render_ms','request_to_receive_ms'];
-function renderTiming_(p,id,body,len) {
- const key=p.getProperty('BOARD_TIMING_KEY'), viewToken=p.getProperty('VIEW_TOKEN');
- const okKey=(key&&key.length>=32&&key!==p.getProperty('BOARD_WRITE_KEY')&&body.key===key)||(viewToken&&viewToken.length>=32&&body.key===viewToken);
- if(typeof body.key!=='string'||!okKey)return json_({ok:false,error:'forbidden'});
- const sheetId=p.getProperty('BOARD_TIMING_LOG_SHEET_ID');
- if(!sheetId)return json_({ok:false,error:'unconfigured'});
- const now=Date.now(), {rev,requestedAtMs,receivedAtMs,renderedAtMs}=body;
- if(len>1024||typeof rev!=='string'||!/^[0-9]{13}$/.test(rev)||[requestedAtMs,receivedAtMs,renderedAtMs].some(n=>!Number.isSafeInteger(n))||requestedAtMs>receivedAtMs||receivedAtMs>renderedAtMs||renderedAtMs-requestedAtMs>60000||Math.abs(renderedAtMs-now)>60000)return json_({ok:false,error:'invalid timing'});
- const lock=LockService.getScriptLock();
- if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
- try {
-  const saved=Number(rev);
-  if(receivedAtMs-saved < -30000||receivedAtMs-saved>120000)return json_({ok:false,error:'invalid timing'});
-  const file=SpreadsheetApp.openById(sheetId), sheet=file.getSheetByName('render_timing')||file.insertSheet('render_timing');
-  const last=sheet.getLastRow();
-  if(!last)sheet.appendRow(RENDER_TIMING_COLUMNS_);
-  else {
-   const header=sheet.getRange(1,1,1,RENDER_TIMING_COLUMNS_.length).getValues()[0];
-   if(RENDER_TIMING_COLUMNS_.some((name,i)=>header[i]!==name))return json_({ok:false,error:'log schema mismatch'});
-   if(last>1&&sheet.getRange(2,1,last-1,1).getValues().some(row=>String(row[0])===rev))return json_({ok:true,duplicate:true});
-  }
-  sheet.appendRow([rev,...[saved,requestedAtMs,receivedAtMs,renderedAtMs].map(n=>new Date(n).toISOString()),receivedAtMs-saved,renderedAtMs-receivedAtMs,receivedAtMs-requestedAtMs]);
-  SpreadsheetApp.flush();
-  return json_({ok:true,logged:true});
- } finally {lock.releaseLock();}
 }
 
 function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=invalid',{muteHttpExceptions:true});}
