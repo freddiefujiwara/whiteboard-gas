@@ -338,3 +338,77 @@ and separate explicit operational approval. Script Properties are trusted
 operator-controlled storage, not an anti-rollback mechanism: manual removal or
 replacement of all rehearsal state is outside the protocol. Preserve the
 manifest, phase and claim; no implicit recovery or garbage collection.
+
+### Transport mode discovery and production witness admission gate
+
+The new authenticated POST `{action:"transport_mode",token:viewToken}`
+returns exactly `{ok:true,mode,generation,scope}`. Mode is `legacy`,
+`unified` or `frozen`. Generation is a 64-hex value only for unified,
+otherwise null. Scope is the owner-provisioned, opaque 64-hex
+`TRANSPORT_SCOPE` Script Property: it identifies the board's shared viewer
+role, **not an individual user or device**, and must match the distributor's
+configured scope. It does not change when the view token is rotated.
+Missing or malformed scope gives an explicit error on this new RPC only;
+existing legacy clients and auth/magic APIs are unaffected. Set the same
+scope on GAS and distributor, deploy both mode-discovery implementations
+first, and only then deploy the mode-aware frontend. The new frontend must
+stop on missing, contradictory or unauthorized mode responses, not infer
+legacy or fallback on error.
+
+Normal legacy is reported explicitly when no cutover/production gate is
+configured. The existing isolated stage can report unified only with a
+verified journal and owner claim; isolated rehearsal requires active phase
+and exact proof/authority. Missing state, corrupt configuration or explicit
+production admission configuration reports frozen. Old canonical journal
+RPCs still require their exact configured generation; no browser receives
+internal keys. Legacy reads and mutations are refused while the production
+gate is configured; existing board/auth configuration is not migrated.
+
+**This release does not activate production, even after a valid witness
+signature.** It implements the actual authenticated verifier and one-use
+challenge CAS; the independently durable commit/high-water witness protocol
+and real operator proof remain mandatory before enabling production writer,
+projection or fallback. Do not set any production-gate property on the
+current running production board for a test: explicit presence will freeze
+legacy board reads/writes. Use synthetic VM tests only unless separate
+operational authorization establishes a dedicated isolated environment.
+
+The future owner-managed production admission properties are:
+
+- `UNIFIED_PRODUCTION_GATE=true`, `UNIFIED_JOURNAL_ENV=production`,
+  `UNIFIED_JOURNAL_ENABLED=true`, and the exact
+  `UNIFIED_PRODUCTION_SCRIPT_ID`; no rehearsal properties.
+- `UNIFIED_PRODUCTION_KEY`: separate internal management key (not viewer,
+  magic, posting, restore, timing or journal key).
+- `TRANSPORT_SCOPE`, `UNIFIED_JOURNAL_GENERATION`, and
+  `UNIFIED_PRODUCTION_EXPECTED`: exact JSON identity
+  `{scope,generation,owner,hostDigest,writerDirectoryDigest,proofDigest,
+  legacyCaptureDigest,genesisDigest,legacyRevisionBase,phase,checkpoint}`.
+  Owner is UUID; IDs/digests are 64 hex; phase fenced or active;
+  checkpoint is exact `{seq,digest}` (fenced must be genesis seq0).
+- `UNIFIED_PRODUCTION_WITNESS_JWK`: independently provisioned public RSA
+  JWK, exact `{e,kty,n}`, exponent AQAB, 2048–4096-bit modulus, canonical
+  base64url. The key ID is SHA256 UTF-8 JSON.stringify({e,kty:"RSA",n}).
+  Neither a request nor a signed response may select a new trust key.
+
+The management-only requests `journal_production_challenge` and
+`journal_production_admission` require the separate key, exact owner and
+generation. Challenge generates a durable, expiring nonce (one challenge
+at a time per script), bound to expected identity, pinned key, management
+key and script ID. Admission includes `attestation`, a compact RS256 JWS.
+The protected header is exactly
+`{alg:"RS256",typ:"whiteboard-witness+jws",kid}`; payload is the exact
+expected identity fields plus `version:1,purpose:"cutover-admission",
+audience:"whiteboard-production",nonce,iat,exp` (epoch milliseconds), nine
+true flags `legacyIngressClosed,legacyWriterStopped,mutationFenceInstalled,
+oldDeploymentsFenced,completeTombstones,completeQueues,completeDeviceDrafts,exclusiveOwner,independentHighWater`,
+and the five exact zero queue counters listed in rehearsal above. Header/payload must be canonical JSON with canonical base64url segments. The verifier
+requires a matching nonce, 60-second maximum signed lifetime, expiry after
+now, issued-at freshness, exact signed identity/checkpoint, actual empty
+legacy GAS pending and a valid signature under the pinned key. It consumes
+the nonce under ScriptLock and verifies the write by exact readback; replay,
+changed config, mismatched key/owner/checkpoint, absent/malformed signature,
+expired challenge and ambiguous unconfirmed write do not authorize anything.
+A success is `{ok:true,verified:true,mode:"frozen",activationAllowed:false,
+generation,owner,checkpoint}`: it is a verification result, not permission
+to serve canonical writes. On lost response, use a fresh challenge.

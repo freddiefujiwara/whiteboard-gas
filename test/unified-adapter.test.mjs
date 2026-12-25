@@ -2,11 +2,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {createHash,randomUUID} from 'node:crypto';
+import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/unified-journal.mjs';
 
 const generation='a'.repeat(64),key='dedicated-unified-key'.repeat(2),token='viewer-token'.repeat(3);
-const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF';
+const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF',prodChallenge='UNIFIED_PRODUCTION_CHALLENGE';
 const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4000-8000-000000000002';
 const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
@@ -18,7 +18,7 @@ function fixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:k===uploadKey?fault.uploadSet:fault.cutoverSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,prodChallenge].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:k===uploadKey?fault.uploadSet:k===cutoverState?fault.cutoverSet:fault.prodSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -34,8 +34,9 @@ function fixture(options={}){
  let held=false;
  const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
   ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
-  Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
+  Utilities:{getUuid:()=>fault.uuid??randomUUID(),base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')].map(b=>b>127?b-256:b),base64EncodeWebSafe:b=>Buffer.from(b).toString('base64url'),DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
   LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
+ if(options.jwt)new vm.Script(readFileSync(new URL('../JwtLibrary.js',import.meta.url),'utf8')).runInContext(context);
  for(const s of sources)new vm.Script(s.source,{filename:process.cwd()+'/'+s.name}).runInContext(context);
  const normalize=b=>JSON.parse(JSON.stringify(context.validate_(b))),model=createJournalModel(normalize);
  const snapshot=(records=[],tombstones=[])=>({generation,records,tombstones,complete:true});
@@ -471,7 +472,7 @@ test('cutover explicit settings/proof/owner and lock failures fail closed, no ac
  ok(f.post('journal_init',{snapshot}));ok(transition('fenced','active'));
  const raw=f.values[cutoverState];delete f.values[cutoverState];err(f.post('history_list',{}, {token}),'cutover read unavailable');f.values[cutoverState]=raw;
  delete f.values[claimKey];err(f.post('history_list',{}, {token}),'cutover read unavailable');err(read(),'cutover owner required');
- f.values.UNIFIED_JOURNAL_ENV='production';err(read(),'unified forbidden');err(f.post('history_list',{}, {token}),'cutover read unavailable');err(f.post('write_view',{board:board('no')},{token}),'legacy writer fenced');
+ f.values.UNIFIED_JOURNAL_ENV='production';err(read(),'unified forbidden');err(f.post('history_list',{}, {token}),'transport frozen');err(f.post('write_view',{board:board('no')},{token}),'legacy writer fenced');
 });
 test('cutover activation verifies actual snapshot, fences legacy queued writer and refuses disabled or corrupt authority',()=>{
  const {f,proof,transition,snapshot}=cutoverFixture();ok(f.claim());ok(transition('legacy','prepared'));ok(transition('prepared','fenced'));ok(f.post('journal_init',{snapshot}));
@@ -505,4 +506,80 @@ test('fenced rehearsal accepts only matching chunked genesis; seal advertises di
  assert.equal(x.f.values[pointer],undefined);
  const sealed=ok(u.seal());assert.equal(sealed.mode,'staging-cutover-rehearsal');assert.equal(sealed.confirmed.digest,x.envelope.digest);
  assert.equal(ok(x.transition('fenced','active')).phase,'active');
+});
+
+const scope=id(5000),productionKey='synthetic-production-key'.repeat(2),witness=generateKeyPairSync('rsa',{modulusLength:2048}),otherWitness=generateKeyPairSync('rsa',{modulusLength:2048});
+const publicJwk=witness.publicKey.export({format:'jwk'}),witnessJwk={e:publicJwk.e,kty:publicJwk.kty,n:publicJwk.n},kid=hash(witnessJwk);
+function productionFixture(){
+ const expected={scope,generation,owner:ownerId,hostDigest:id(21),writerDirectoryDigest:id(22),proofDigest:id(23),legacyCaptureDigest:id(24),genesisDigest:id(25),legacyRevisionBase:1000,phase:'fenced',checkpoint:{seq:0,digest:id(25)}};
+ const f=fixture({jwt:true,values:{TRANSPORT_SCOPE:scope,UNIFIED_JOURNAL_ENV:'production',UNIFIED_PRODUCTION_GATE:'true',UNIFIED_PRODUCTION_SCRIPT_ID:stage,UNIFIED_PRODUCTION_KEY:productionKey,UNIFIED_PRODUCTION_EXPECTED:JSON.stringify(expected),UNIFIED_PRODUCTION_WITNESS_JWK:JSON.stringify(witnessJwk)}});
+ const auth={key:productionKey,owner:ownerId},challenge=()=>f.post('journal_production_challenge',{},auth);
+ const payload=c=>({version:1,purpose:'cutover-admission',audience:'whiteboard-production',nonce:c.nonce,iat:Date.now(),exp:Date.now()+30000,...expected,
+  legacyIngressClosed:true,legacyWriterStopped:true,mutationFenceInstalled:true,oldDeploymentsFenced:true,completeTombstones:true,completeQueues:true,completeDeviceDrafts:true,exclusiveOwner:true,independentHighWater:true,queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0}});
+ const jws=(payload,header={alg:'RS256',typ:'whiteboard-witness+jws',kid},privateKey=witness.privateKey)=>{
+  const b64=o=>Buffer.from(JSON.stringify(o)).toString('base64url'),message=b64(header)+'.'+b64(payload);
+  return message+'.'+sign('sha256',Buffer.from(message),privateKey).toString('base64url');
+ };
+ const admit=attestation=>f.post('journal_production_admission',{attestation},auth);
+ return {f,expected,challenge,payload,jws,admit,auth};
+}
+test('authenticated transport mode exact schema, stable scope through token rotation, dormant legacy and isolated stage',()=>{
+ const f=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});
+ err(f.post('transport_mode',{}, {token}),'transport scope unavailable');err(f.post('transport_mode',{}, {token:'bad'}),'forbidden');
+ f.values.TRANSPORT_SCOPE=scope;assert.deepEqual(ok(f.post('transport_mode',{}, {token})),{ok:true,mode:'legacy',generation:null,scope});
+ f.values.VIEW_TOKEN='new-view-token'.repeat(3);
+ err(f.post('transport_mode',{}, {token}),'forbidden');
+ assert.deepEqual(ok(f.post('transport_mode',{}, {token:f.values.VIEW_TOKEN})),{ok:true,mode:'legacy',generation:null,scope});
+ f.fault.busy=true;err(f.post('transport_mode',{}, {token:f.values.VIEW_TOKEN}),'busy');
+ const g=fixture({values:{TRANSPORT_SCOPE:scope}});assert.deepEqual(ok(g.post('transport_mode',{}, {token})),{ok:true,mode:'frozen',generation:null,scope});
+ ok(g.init());assert.deepEqual(ok(g.post('transport_mode',{}, {token})),{ok:true,mode:'unified',generation,scope});
+ g.values.UNIFIED_JOURNAL_KEY='short';assert.equal(ok(g.post('transport_mode',{}, {token})).mode,'frozen');
+ const h=cutoverFixture(fixture({values:{TRANSPORT_SCOPE:scope}}));ok(h.f.claim());assert.equal(ok(h.f.post('transport_mode',{}, {token})).mode,'frozen');
+ ok(h.transition('legacy','prepared'));ok(h.transition('prepared','fenced'));ok(h.f.post('journal_init',{snapshot:h.snapshot}));ok(h.transition('fenced','active'));
+ assert.equal(ok(h.f.post('transport_mode',{}, {token})).mode,'unified');
+ delete h.f.values[claimKey];assert.equal(ok(h.f.post('transport_mode',{}, {token})).mode,'frozen');
+ h.f.values.UNIFIED_CUTOVER_REHEARSAL='false';assert.equal(ok(h.f.post('transport_mode',{}, {token})).mode,'frozen');
+});
+test('real RSA witness validates only matching fresh production challenge, remains frozen',()=>{
+ const {f,expected,challenge,payload,jws,admit,auth}=productionFixture();
+ assert.deepEqual(ok(f.post('transport_mode',{}, {token})),{ok:true,mode:'frozen',generation:null,scope});
+ err(f.post('write_view',{board:board('unsafe')},{token}),'legacy writer fenced');
+ err(f.post('read_view',{}, {token}),'transport frozen');err(f.post('history_list',{}, {token}),'transport frozen');
+ err(f.post('fallback_get',{}, {token}),'transport frozen');err(f.post('journal_pending_read',{}, {token}),'unified forbidden');
+ err(f.post('journal_production_challenge',{}, {token,owner:ownerId}),'production admission forbidden');
+ err(f.post('journal_production_challenge',{owner:otherOwner},auth),'production admission forbidden');
+ err(admit('not signed'),'production challenge unavailable');
+ const c=ok(challenge());assert.equal(c.activationAllowed,false);assert.match(c.nonce,/^[a-f0-9]{64}$/);
+ const good=payload(c);
+ for(const altered of [{nonce:id(9)},{purpose:'commit'},{audience:'other'},{version:2},{scope:id(33)},{phase:'active'},{owner:otherOwner},{checkpoint:{seq:1,digest:id(30)}},{legacyWriterStopped:false},{exclusiveOwner:false},{independentHighWater:false},{queues:{...good.queues,deviceDrafts:1}},{extra:true},{iat:Date.now()-100000},{iat:Date.now()+100000,exp:Date.now()+130000},{exp:Date.now()-1},{exp:good.iat+60001}]){
+  err(admit(jws({...good,...altered})),'production attestation rejected');
+ }
+ err(admit(jws(good,{alg:'none',typ:'whiteboard-witness+jws',kid})),'production attestation rejected');
+ err(admit(jws(good,{alg:'RS256',typ:'whiteboard-witness+jws',kid:id(8)})),'production attestation rejected');
+ err(admit(jws(good,undefined,otherWitness.privateKey)),'production attestation rejected');
+ const noncanonical=Buffer.from(JSON.stringify({alg:'RS256',typ:'whiteboard-witness+jws',kid})).toString('base64url')+'.'+Buffer.from(' '+JSON.stringify(good)).toString('base64url');
+ err(admit(noncanonical+'.'+sign('sha256',Buffer.from(noncanonical),witness.privateKey).toString('base64url')),'production attestation rejected');
+ const proof=ok(admit(jws(good)));assert.deepEqual(proof,{ok:true,verified:true,mode:'frozen',activationAllowed:false,generation,owner:ownerId,checkpoint:expected.checkpoint});
+ err(admit(jws(good)),'production challenge unavailable');assert.equal(f.values[pointer],undefined);
+ assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'frozen');
+});
+test('production proof binding, pin, challenge write and config errors cannot open transport',()=>{
+ const {f,expected,challenge,payload,jws,admit,auth}=productionFixture();
+ f.fault.busy=true;err(challenge(),'busy');delete f.fault.busy;
+ f.fault.uuid='bad';err(challenge(),'production admission unavailable');delete f.fault.uuid;
+ f.fault.prodSet='before';err(challenge(),'production challenge unconfirmed');delete f.fault.prodSet;
+ const c=ok(challenge()),good=payload(c);
+ err(admit('x'),'production attestation rejected');err(admit(null),'production attestation rejected');err(admit('x'.repeat(12001)),'production attestation rejected');err(admit('abc.def.ghi'),'production attestation rejected');
+ for(const sub of [{...expected,phase:'wrong'},{...expected,legacyRevisionBase:0},{...expected,scope:id(8)},{...expected,generation:id(7)},{...expected,checkpoint:{seq:1,digest:id(9)}}]){
+  f.values.UNIFIED_PRODUCTION_EXPECTED=JSON.stringify(sub);err(challenge(),'production admission forbidden');
+ }
+ f.values.UNIFIED_PRODUCTION_EXPECTED=JSON.stringify({...expected,hostDigest:id(31)});err(admit(jws(good)),'production challenge unavailable');f.values.UNIFIED_PRODUCTION_EXPECTED=JSON.stringify(expected);
+ for(const jwk of [{...witnessJwk,kty:'EC'},{...witnessJwk,e:'Aw'},{...witnessJwk,n:'short'},{...witnessJwk,n:'A'.repeat(342)},{...witnessJwk,n:witnessJwk.n.slice(0,-1)+'A'}]){
+  f.values.UNIFIED_PRODUCTION_WITNESS_JWK=JSON.stringify(jwk);err(challenge(),'production admission forbidden');
+ }
+ f.values.UNIFIED_PRODUCTION_WITNESS_JWK=JSON.stringify(witnessJwk);
+ f.fault.prodSet='before';err(admit(jws(good)),'production admission unconfirmed');f.fault.prodSet='after';ok(admit(jws(good)));
+ f.values.whiteboard_pending_post=JSON.stringify({fileId:'pending'});err(challenge(),'production admission forbidden');delete f.values.whiteboard_pending_post;
+ const saved=f.values.UNIFIED_PRODUCTION_KEY;f.values.UNIFIED_PRODUCTION_KEY=token;err(challenge(),'production admission forbidden');f.values.UNIFIED_PRODUCTION_KEY=saved;
+ delete f.values.UNIFIED_PRODUCTION_GATE;err(challenge(),'production admission forbidden');assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'frozen');
 });
