@@ -174,6 +174,77 @@ function unifiedAccept_(p,c,models,body,m){
  return json_({ok:true,generation:c.generation,pending:r.pending,duplicate:r.duplicate,...unifiedDisplay_(m,models),
   ...(r.receipt?{receipt:r.receipt,digest:m.projected[r.receipt.seq-1].digest}:{})});
 }
+// Durable upload reservation contains only an immutable private index pointer;
+// each accepted chunk is immutable, and the canonical pointer is written only at seal.
+const UNIFIED_BOOTSTRAP_='UNIFIED_JOURNAL_BOOTSTRAP';
+const UNIFIED_CHUNK_MAX_=60000;
+const unifiedBootstrapAction_=action=>['journal_bootstrap_begin','journal_bootstrap_chunk','journal_bootstrap_seal'].includes(action);
+function unifiedUploadFile_(c,kind,data){
+ const name='unified-bootstrap-'+kind+'-'+Utilities.getUuid()+'.json';
+ const file=unifiedFolder_(c).createFile(name,data,'application/json');
+ if(!historyPrivate_(file)||file.getName()!==name||!unifiedParent_(file,c.folderId)||file.getBlob().getDataAsString('UTF-8')!==data)throw Error('upload file unconfirmed');
+ return {fileId:file.getId(),name,digest:historyId_(data)};
+}
+function unifiedUploadRead_(c,kind,ref){
+ if(!unifiedExact_(ref,['fileId','name','digest'])||typeof ref.fileId!=='string'||!ref.fileId||typeof ref.name!=='string'||!new RegExp('^unified-bootstrap-'+kind+'-[a-f0-9-]{36}\\.json$').test(ref.name)||!unifiedId_(ref.digest))throw Error('invalid upload reference');
+ unifiedFolder_(c);
+ const file=DriveApp.getFileById(ref.fileId);
+ if(!historyPrivate_(file)||file.getName()!==ref.name||!unifiedParent_(file,c.folderId))throw Error('invalid upload file');
+ const data=file.getBlob().getDataAsString('UTF-8');
+ if(historyId_(data)!==ref.digest)throw Error('invalid upload digest');
+ return data;
+}
+function unifiedUploadBounds_(totalChunks,totalChars){
+ return Number.isSafeInteger(totalChunks)&&totalChunks>=1&&totalChunks<=256&&Number.isSafeInteger(totalChars)&&totalChars>=totalChunks&&totalChars<=UNIFIED_MAX_MANIFEST_&&totalChars<=totalChunks*UNIFIED_CHUNK_MAX_;
+}
+function unifiedUploadLoad_(p,c){
+ const raw=p.getProperty(UNIFIED_BOOTSTRAP_);
+ if(raw===null||raw===undefined)return null;
+ const u=JSON.parse(unifiedUploadRead_(c,'index',JSON.parse(raw)));
+ if(!unifiedExact_(u,['generation','owner','expectedDigest','totalChunks','totalChars','receivedChars','chunks'])||u.generation!==c.generation||!unifiedOwner_(u.owner)||!unifiedId_(u.expectedDigest)||!unifiedUploadBounds_(u.totalChunks,u.totalChars)||!Array.isArray(u.chunks)||u.chunks.length>u.totalChunks||!unifiedCounter_(u.receivedChars)||u.receivedChars>u.totalChars||u.chunks.reduce((sum,r)=>sum+r.chars,0)!==u.receivedChars||!u.chunks.every(r=>unifiedExact_(r,['ref','chars'])&&Number.isSafeInteger(r.chars)&&r.chars>=1&&r.chars<=UNIFIED_CHUNK_MAX_))throw Error('invalid upload index');
+ return u;
+}
+function unifiedUploadSave_(p,c,u){
+ const raw=JSON.stringify(unifiedUploadFile_(c,'index',JSON.stringify(u)));
+ try{p.setProperty(UNIFIED_BOOTSTRAP_,raw);}catch(_){}
+ return p.getProperty(UNIFIED_BOOTSTRAP_)===raw;
+}
+function unifiedUploadProgress_(c,u,duplicate,sealed=false){
+ return json_({ok:true,generation:c.generation,expectedDigest:u.expectedDigest,nextIndex:sealed?u.totalChunks:u.chunks.length,receivedChars:sealed?u.totalChars:u.receivedChars,duplicate,sealed});
+}
+function unifiedUpload_(p,c,models,body,m,claim){
+ const {action,owner,expectedDigest}=body;
+ if(!unifiedId_(expectedDigest))return unifiedError_('invalid bootstrap digest');
+ const u=unifiedUploadLoad_(p,c);
+ if(action==='journal_bootstrap_begin'){
+  const {totalChunks,totalChars}=body;
+  if(!unifiedUploadBounds_(totalChunks,totalChars))return unifiedError_('invalid bootstrap size');
+  if(u&&(u.owner!==owner||u.expectedDigest!==expectedDigest||u.totalChunks!==totalChunks||u.totalChars!==totalChars))return unifiedError_('bootstrap reservation conflict');
+  if(m)return m.genesisDigest===expectedDigest?unifiedUploadProgress_(c,{expectedDigest,totalChunks,totalChars},true,true):unifiedError_('journal already initialized');
+  if(u)return unifiedUploadProgress_(c,u,true);
+  const next={generation:c.generation,owner,expectedDigest,totalChunks,totalChars,receivedChars:0,chunks:[]};
+  return unifiedUploadSave_(p,c,next)?unifiedUploadProgress_(c,next,false):unifiedError_('bootstrap commit unconfirmed');
+ }
+ if(m)return action==='journal_bootstrap_seal'&&m.genesisDigest===expectedDigest?unifiedRead_(m,models,c,true,claim,owner):unifiedError_('journal already initialized');
+ if(!u||u.owner!==owner||u.expectedDigest!==expectedDigest)return unifiedError_('bootstrap reservation conflict');
+ if(action==='journal_bootstrap_chunk'){
+  const {index,data}=body;
+  if(!unifiedCounter_(index)||index>=u.totalChunks||typeof data!=='string'||!data.length||data.length>UNIFIED_CHUNK_MAX_||/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(data))return unifiedError_('invalid bootstrap chunk');
+  if(index<u.chunks.length)return unifiedUploadRead_(c,'chunk',u.chunks[index].ref)===data?unifiedUploadProgress_(c,u,true):unifiedError_('bootstrap chunk conflict');
+  if(index!==u.chunks.length)return unifiedError_('bootstrap chunk out of order');
+  const receivedChars=u.receivedChars+data.length,remaining=u.totalChunks-index-1;
+  if(receivedChars+remaining>u.totalChars||receivedChars+remaining*UNIFIED_CHUNK_MAX_<u.totalChars)return unifiedError_('invalid bootstrap length');
+  const next={...u,receivedChars,chunks:[...u.chunks,{ref:unifiedUploadFile_(c,'chunk',data),chars:data.length}]};
+  return unifiedUploadSave_(p,c,next)?unifiedUploadProgress_(c,next,false):unifiedError_('bootstrap commit unconfirmed');
+ }
+ if(u.chunks.length!==u.totalChunks||u.receivedChars!==u.totalChars)return unifiedError_('bootstrap incomplete');
+ const data=u.chunks.map(r=>unifiedUploadRead_(c,'chunk',r.ref)).join('');
+ if(data.length!==u.totalChars)return unifiedError_('invalid bootstrap length');
+ let snapshot;try{snapshot=JSON.parse(data);}catch(_){return unifiedError_('invalid bootstrap snapshot');}
+ const r=models.journal.initialize(snapshot);
+ if(!r.ok||r.envelope.state.generation!==c.generation||r.envelope.digest!==expectedDigest)return unifiedError_('invalid bootstrap snapshot');
+ return unifiedInit_(p,c,models,{snapshot,owner},null,claim);
+}
 function unifiedJournal_(p,body){
  const c=unifiedConfig_(p);
  if(!unifiedAuth_(p,c,body))return unifiedError_('unified forbidden');
@@ -187,8 +258,12 @@ function unifiedJournal_(p,body){
   if(body.action==='journal_claim')return unifiedClaim_(p,c,body,m,claim);
   if(body.action==='journal_release')return unifiedRelease_(p,c,body,m,claim);
   if(m&&!claim)return unifiedError_('writer claim missing');
-  if(['journal_init','journal_project'].includes(body.action)&&(!unifiedOwner_(body.owner)||claim?.owner!==body.owner))return unifiedError_('writer claim required');
-  if(body.action==='journal_init')return unifiedInit_(p,c,models,body,m,claim);
+  if((['journal_init','journal_project'].includes(body.action)||unifiedBootstrapAction_(body.action))&&(!unifiedOwner_(body.owner)||claim?.owner!==body.owner))return unifiedError_('writer claim required');
+  if(unifiedBootstrapAction_(body.action))return unifiedUpload_(p,c,models,body,m,claim);
+  if(body.action==='journal_init'){
+   if(!m&&p.getProperty(UNIFIED_BOOTSTRAP_))return unifiedError_('bootstrap in progress');
+   return unifiedInit_(p,c,models,body,m,claim);
+  }
   if(!m)return unifiedError_('journal not initialized');
   if(body.action==='journal_read'||body.action==='journal_pending_read')return unifiedRead_(m,models,c,body.action==='journal_read',claim,body.owner);
   if(body.action==='journal_project')return unifiedProject_(p,c,models,body,m);
