@@ -17,7 +17,7 @@ function fixture(opts={}){
   const id='file-'+(++allocated),file=privateResource({getId:()=>id,raw,name,trashed:false,getBlob:()=>({getDataAsString:()=>file.raw}),isTrashed:()=>file.trashed,setTrashed:v=>{if(opts.trashFailure)throw Error('trash');file.trashed=v;}});
   files.set(id,file);return file;
  }});
- const context=vm.createContext({...(opts.Date?{Date:opts.Date}:{}),ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>{let owned=false;return {tryLock:()=>{if(opts.busy||held)return false;held=owned=true;return true;},hasLock:()=>owned,releaseLock:()=>{assert.equal(owned,true);held=owned=false;releases++;}};}}});
+ const context=vm.createContext({...(opts.Date?{Date:opts.Date}:{}),ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>{let owned=false;return {tryLock:()=>{opts.beforeLock?.();if(opts.busy||held)return false;held=owned=true;return true;},hasLock:()=>owned,releaseLock:()=>{assert.equal(owned,true);held=owned=false;releases++;}};}}});
  new vm.Script(source,{filename:process.cwd()+'/Code.js'}).runInContext(context);
  const post=(action,payload={},t=token)=>context.doPost({postData:{contents:JSON.stringify({action,token:t,...payload})}});
  return {post,files,folder,values,allocated:()=>allocated,folders:()=>folders,releases:()=>releases};
@@ -283,4 +283,89 @@ test('history edit is off by default and disabling it never hides saved edits',(
  assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'edited');
  assert.equal(s.post('history_update',{...params,expectedContentId:after.contentId,board:board('must not save')}).error,'history update disabled');
  assert.equal(s.allocated(),2);
+});
+
+const prepareParams=(t,rev='21')=>{
+ const input=board(t),canonical=board(t);
+ // Match validate_ ordering and defaults, as the distributor does.
+ canonical.objects=[{id:'t',type:'text',x:10,y:10,w:100,h:20,color:'#214267',text:t}];
+ const id=createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+ return {id,expectedContentId:id,rev,board:input};
+};
+test('edit preparation verifies digest and permission, creates only an unchanged original, and respects CAS',()=>{
+ const opts={values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}},s=fixture(opts),p=prepareParams('live');
+ for(const key of ['w'.repeat(40),'m'.repeat(40)])assert.equal(s.post('history_prepare_edit',{...p,key},'wrong').error,'forbidden');
+ assert.equal(s.post('history_prepare_edit',p).error,'history update disabled');
+ assert.equal(s.allocated(),0);assert.equal(s.folders(),0);
+ s.values.HISTORY_UPDATE_ENABLED='true';
+ assert.equal(s.post('history_prepare_edit',{...p,id:'0'.repeat(64)}).error,'invalid id');
+ assert.equal(s.post('history_prepare_edit',{...p,expectedContentId:'0'.repeat(64)}).error,'invalid id');
+ assert.equal(s.post('history_prepare_edit',{...p,rev:'0'}).error,'invalid revision');
+ assert.equal(s.post('history_prepare_edit',{...p,board:{}}).error,'invalid request');
+ opts.busy=true;
+ assert.equal(s.post('history_prepare_edit',p).error,'busy');assert.equal(s.allocated(),0);
+ opts.busy=false;
+ const first=s.post('history_prepare_edit',p);
+ assert.deepEqual(first,{ok:true,retained:true,entry:{id:p.id,rev:p.rev}});
+ assert.deepEqual(s.post('history_prepare_edit',{...p,rev:'1',inserted:true}),first);
+ assert.equal(s.allocated(),1);
+ const snapshot=s.post('history_get',{id:p.id,edit:true});
+ assert.equal(snapshot.editable,true);assert.equal(snapshot.entry.board.objects[0].text,'live');
+ const edited=s.post('history_update',{id:p.id,expectedContentId:p.id,board:board('edited')});
+ assert.equal(edited.ok,true);assert.equal(edited.entry.id,p.id);assert.equal(edited.entry.rev,p.rev);
+ assert.deepEqual(s.post('history_prepare_edit',p),{ok:true,retained:true,entry:edited.entry});
+ assert.equal(s.post('history_update',{id:p.id,expectedContentId:p.id,board:board('stale')}).error,'history conflict');
+ assert.equal(s.allocated(),2);assert.equal(s.values.board_meta,undefined);
+ assert.equal(s.post('history_delete',{id:p.id}).deleted,true);
+ const allocations=s.allocated(),index=s.values.whiteboard_history_index;
+ assert.equal(s.post('history_prepare_edit',p).error,'history deleted');
+ assert.equal(s.allocated(),allocations);assert.equal(s.values.whiteboard_history_index,index);
+ assert.equal(s.post('history_get',{id:p.id}).error,'not found');
+});
+
+test('a full archive cannot be changed by preparation; normal archive rotation remains unchanged',()=>{
+ const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}});
+ for(let i=1;i<=20;i++)assert.equal(s.post('history_put',{rev:String(i),board:board('kept'+i)}).retained,true);
+ const before=s.post('history_list').entries,index=s.values.whiteboard_history_index,allocations=s.allocated(),releases=s.releases();
+ assert.equal(s.post('history_prepare_edit',prepareParams('newest')).error,'history capacity');
+ assert.equal(s.releases(),releases+1);
+ assert.deepEqual(s.post('history_list').entries,before);assert.equal(s.values.whiteboard_history_index,index);
+ assert.equal(s.allocated(),allocations);assert.ok([...s.files.values()].every(f=>!f.trashed));
+ // Existing snapshots are still editable at capacity and no timestamp changes.
+ const old=prepareParams('kept1','30');
+ assert.deepEqual(s.post('history_prepare_edit',old),{ok:true,retained:true,entry:before.at(-1)});
+ assert.equal(s.allocated(),allocations);assert.equal(s.values.whiteboard_history_index,index);
+ const newest=s.post('history_put',{rev:'21',board:board('ordinary rotation')});
+ assert.equal(newest.retained,true);assert.equal(s.post('history_list').entries.length,20);
+ assert.equal(s.files.get('file-1').trashed,true);
+});
+
+test('edit preparation uses the locked index; a concurrent write fills the last slot first',()=>{
+ const opts={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(opts);
+ for(let i=1;i<=19;i++)s.post('history_put',{rev:String(i),board:board('kept'+i)});
+ opts.beforeLock=()=>{
+  delete opts.beforeLock;
+  assert.equal(s.post('history_put',{rev:'20',board:board('concurrent')}).retained,true);
+ };
+ const p=prepareParams('current');
+ assert.equal(s.post('history_prepare_edit',p).error,'history capacity');assert.equal(s.allocated(),20);
+ assert.equal(s.post('history_list').entries.length,20);assert.ok([...s.files.values()].every(f=>!f.trashed));
+ assert.equal(s.post('history_get',{id:p.id}).error,'not found');
+});
+
+test('edit preparation fails closed for unreadable existing files and failed index commits',()=>{
+ const opts={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(opts),p=prepareParams('existing');
+ s.post('history_prepare_edit',p);
+ const original=s.files.get('file-1'),raw=original.raw;
+ original.raw=JSON.stringify(board('tampered'));
+ assert.equal(s.post('history_prepare_edit',p).error,'invalid snapshot');
+ original.raw=raw;original.getSharingAccess=()=> 'ANYONE';
+ assert.equal(s.post('history_prepare_edit',p).error,'not found');assert.equal(s.allocated(),1);
+ opts.failIndex=true;
+ const index=s.values.whiteboard_history_index;
+ assert.equal(s.post('history_prepare_edit',prepareParams('failed')).error,'invalid request');
+ assert.equal(s.files.get('file-2').trashed,true);assert.equal(original.trashed,false);assert.equal(s.values.whiteboard_history_index,index);
+ opts.trashFailure=true;
+ assert.equal(s.post('history_prepare_edit',prepareParams('failed again')).error,'invalid request');
+ assert.equal(s.values.whiteboard_history_index,index);assert.equal(original.trashed,false);
 });

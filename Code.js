@@ -303,7 +303,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
-  if(['history_list','history_get','history_put','history_delete','history_update','insert_history'].includes(body?.action))return history_(p,body);
+  if(['history_list','history_get','history_put','history_delete','history_update','history_prepare_edit','insert_history'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
@@ -463,12 +463,30 @@ function history_(p,body){
    return json_({ok:true,entry:historyMeta_(entry)});
   }finally{lock.releaseLock();}
  }
- const inserting=body.action==='insert_history';
+ const inserting=body.action==='insert_history',preparing=body.action==='history_prepare_edit';
  if(!inserting&&(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0))return json_({ok:false,error:'invalid revision'});
  const board=validate_(body.board),id=historyId_(board);
+ if(preparing&&(body.id!==id||body.expectedContentId!==id))return json_({ok:false,error:'invalid id'});
  const entry={id,rev:inserting?'0':body.rev,...(inserting||body.inserted===true?{inserted:true}:{})};
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
+  // Edit admission is opt-in and never evicts other figures, even if the
+  // archive fills between the distributor's read and this locked operation.
+  if(preparing){
+   if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
+   if(historyDeleted_(p,id))return json_({ok:false,error:'history deleted'});
+   const index=historyIndex_(p),found=index.find(e=>e.id===id);
+   if(found){
+    const snapshot=historySnapshot_(found);
+    return snapshot.ok?json_({ok:true,retained:true,entry:historyMeta_(found)}):json_(snapshot);
+   }
+   if(index.length>=HISTORY_LIMIT_)return json_({ok:false,error:'history capacity'});
+   const file=historyFolder_(p).createFile(id+'.json',JSON.stringify(board),'application/json');
+   try{
+    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_([...index,{id,rev:body.rev,fileId:file.getId()}]))});
+   }catch(e){try{file.setTrashed(true);}catch(_){}throw e;}
+   return json_({ok:true,retained:true,entry:{id,rev:body.rev}});
+  }
   if(historyDeleted_(p,id))return json_({ok:true,retained:false,deleted:true,entry});
   const index=historyIndex_(p),found=index.find(e=>e.id===id);
   if(inserting)entry.rev=String(Math.max(Date.now(),...index.map(e=>Number(e.rev)+1)));
