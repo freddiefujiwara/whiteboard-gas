@@ -483,3 +483,30 @@ signature proves possession of the pinned key, not that a real independent
 witness has durable membership records; the independent witness service
 and true production admission/high-water operations are separately required.
 Do not configure these test properties on a real project.
+
+### Two-system asynchronous production admission
+
+The optional `production-two-system` path is off by default. It uses the
+existing distributor and GAS only, after an operator-approved migration.
+`UNIFIED_TWO_SYSTEM_PRODUCTION=true`, `UNIFIED_TWO_SYSTEM_SCRIPT_ID`,
+`UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID`, `UNIFIED_JOURNAL_ENV=production`,
+`UNIFIED_JOURNAL_ENABLED=true` and the existing private journal folder/key,
+transport scope, generation and complete phase proof must all agree.
+The actual `ScriptApp.getScriptId()` and deployed `getService().getUrl()`
+are checked, with no fallback to another stage or witness configuration.
+A partial new configuration freezes rather than enabling legacy writes.
+The old witness and staging configuration are mutually exclusive with this
+production path. The phase proof is `policy: "two-system-async"`, scope,
+scriptId, deploymentId, gasCheckpoint and distributorCheckpoint, in addition
+to the current complete capture/old writer fence/empty queue checks.
+Before active, new fallback writes and old mutations are rejected. Active
+reads use the exact unified state and old mutating APIs stay fenced.
+
+This accepts the operational risk that a local disk loss/rollback before
+GAS acknowledgement may lose an unreplicated edit. It does not add a witness
+service or send any extra request on each commit. Existing stage and witness
+paths retain their old behavior. Settings are **not** provisioned by this
+code or CI. The operator must separately verify and disable all previously
+deployed old write endpoints, actual backups, complete snapshots, and exact
+local/GAS initial checkpoint before activating. Local tests use only the
+VM and synthetic identities, not actual Apps Script deployment.

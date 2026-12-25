@@ -33,7 +33,7 @@ function fixture(options={}){
  }});
  let held=false;
  const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
-  ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
+  ScriptApp:{getScriptId:()=>fault.project??stage,getService:()=>({getUrl:()=>fault.deploymentUrl??'https://script.google.com/macros/s/synthetic-deployment/exec'})},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
   Utilities:{getUuid:()=>fault.uuid??randomUUID(),base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')].map(b=>b>127?b-256:b),base64EncodeWebSafe:b=>Buffer.from(b).toString('base64url'),DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
   LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
  if(options.jwt)new vm.Script(readFileSync(new URL('../JwtLibrary.js',import.meta.url),'utf8')).runInContext(context);
@@ -703,4 +703,44 @@ test('read-only projection probe validates dedicated endpoint before claim witho
  const file=x.f.file(),old=JSON.parse(file.raw),oldPtr=JSON.parse(x.f.values[pointer]);
  old.genesisDigest=id(99);file.raw=JSON.stringify(old);x.f.values[pointer]=JSON.stringify({...oldPtr,digest:hash(old)});
  err(x.f.post('journal_projection_probe'),'projection witness authority mismatch');
+});
+
+test('two-system cutover requires exact scope and both checkpoints, never enables production',()=>{
+ const {f,snapshot,envelope,proof}=cutoverFixture(),{externalCheckpoint,...base}=proof,scope=id(8000);
+ const two={...base,policy:'two-system-async',scope,gasCheckpoint:externalCheckpoint};
+ const set=p=>{f.values[cutoverProof]=JSON.stringify(p);};
+ const read=()=>f.post('journal_cutover_read');
+ const mode=()=>f.post('transport_mode',{}, {token});
+ const transition=(expectedPhase,targetPhase)=>f.post('journal_cutover_transition',{expectedPhase,targetPhase,expectedProofDigest:hash(two)});
+ f.values.TRANSPORT_SCOPE=scope;
+ for(const broken of [{...two,policy:'other'},{...two,scope:'bad'},{...two,scope:id(5)},{...two,externalCheckpoint},{...two,gasCheckpoint:{...externalCheckpoint,digest:id(5)}}]){
+  set(broken);err(f.claim(),'journal unavailable');assert.equal(ok(mode()).mode,'frozen');
+ }
+ set(two);ok(f.claim());assert.equal(ok(read()).policy,two.policy);assert.equal(ok(read()).scope,scope);assert.equal(Object.hasOwn(ok(read()),'externalCheckpoint'),false);
+ ok(transition('legacy','prepared'));ok(transition('prepared','fenced'));ok(f.post('journal_init',{snapshot}));
+ assert.equal(ok(mode()).mode,'frozen');ok(transition('fenced','active'));assert.equal(ok(mode()).mode,'unified');
+ assert.equal(ok(f.post('journal_read')).confirmed.digest,envelope.digest);
+ f.values.UNIFIED_JOURNAL_ENV='production';assert.equal(ok(mode()).mode,'frozen');err(f.post('journal_read'),'unified forbidden');
+});
+
+test('production-target configuration in VM is opt-in, exact project/deployment, exclusive policy and frozen until operator phase',()=>{
+ const {f,snapshot,envelope,proof}=cutoverFixture(),{externalCheckpoint,...base}=proof,scope=id(8001),scriptId=stage,deploymentId='synthetic-deployment';
+ const p={...base,policy:'two-system-async',scope,scriptId,deploymentId,gasCheckpoint:externalCheckpoint};
+ delete f.values.UNIFIED_CUTOVER_REHEARSAL;delete f.values.UNIFIED_JOURNAL_STAGING_SCRIPT_ID;
+ Object.assign(f.values,{TRANSPORT_SCOPE:scope,UNIFIED_JOURNAL_ENV:'production',UNIFIED_TWO_SYSTEM_PRODUCTION:'true',UNIFIED_TWO_SYSTEM_SCRIPT_ID:scriptId,UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID:deploymentId,[cutoverProof]:JSON.stringify(p)});
+ const mode=()=>f.post('transport_mode',{}, {token});const read=()=>f.post('journal_cutover_read');
+ const tr=(expectedPhase,targetPhase)=>f.post('journal_cutover_transition',{expectedPhase,targetPhase,expectedProofDigest:hash(p)});
+ for(const change of [{UNIFIED_TWO_SYSTEM_PRODUCTION:'false'},{UNIFIED_JOURNAL_ENV:'staging'},{UNIFIED_JOURNAL_ENABLED:'false'},{UNIFIED_PRODUCTION_GATE:'true'},{UNIFIED_PROJECTION_WITNESS_TEST:'true'},{UNIFIED_CUTOVER_REHEARSAL:'true'},{UNIFIED_JOURNAL_STAGING_SCRIPT_ID:'other'},{UNIFIED_TWO_SYSTEM_SCRIPT_ID:'wrong'},{UNIFIED_TWO_SYSTEM_SCRIPT_ID:'wrong-script'},{UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID:'wrong'}]){
+  const previous={};for(const k of Object.keys(change))previous[k]=f.values[k];Object.assign(f.values,change);
+  assert.equal(ok(mode()).mode,'frozen');err(f.claim(),'unified forbidden');assert.equal(f.post('read_view',{}, {token}).ok,false);
+  for(const k of Object.keys(previous))if(previous[k]===undefined)delete f.values[k];else f.values[k]=previous[k];
+ }
+ f.fault.deploymentUrl='https://script.google.com/macros/s/another/exec';err(f.claim(),'unified forbidden');delete f.fault.deploymentUrl;
+ for(const broken of [{...p,scriptId:'wrong-script'},{...p,deploymentId:'wrong-deployment'},{...base,externalCheckpoint}]){f.values[cutoverProof]=JSON.stringify(broken);err(f.claim(),'journal unavailable');}
+ f.values[cutoverProof]=JSON.stringify(p);ok(f.claim());const r=ok(read());assert.equal(r.mode,'production-two-system');assert.equal(r.scriptId,scriptId);assert.equal(r.deploymentId,deploymentId);assert.equal(r.activationAllowed,false);
+ assert.equal(ok(mode()).mode,'frozen');err(f.post('read_view',{}, {token}),'transport frozen');
+ err(f.post('journal_production_challenge'),'production admission forbidden');
+ ok(tr('legacy','prepared'));ok(tr('prepared','fenced'));ok(f.post('journal_init',{snapshot}));err(f.post('read_view',{}, {token}),'transport frozen');
+ ok(tr('fenced','active'));assert.equal(ok(mode()).mode,'unified');assert.equal(ok(f.post('journal_read')).confirmed.digest,envelope.digest);assert.equal(ok(f.post('journal_read')).mode,'production-two-system');assert.equal(ok(f.post('journal_pending_read',{}, {token})).mode,'unified');
+ assert.equal(ok(f.post('read_view',{}, {token})).id,envelope.state.records.at(-1).id);assert.equal(ok(f.post('fallback_get',{}, {token})).pending,null);err(f.post('write_view',{board:f.record(1,10).board},{token}),'legacy writer fenced');
 });

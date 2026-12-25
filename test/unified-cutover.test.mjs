@@ -94,3 +94,10 @@ test('edit back to original content still projects edited history metadata; empt
  const ready=contract.dryRun({...plan,confirmed:empty,captures:[emptyCapture,emptyCapture],externalCheckpoint:emptyCheckpoint,distributorCheckpoint:emptyCheckpoint});
  assert.equal(ready.ok,true);assert.equal(ready.latestId,null);assert.equal(ready.activationAllowed,false);
 });
+
+test('two-system dry-run uses GAS checkpoint explicitly and remains non-activating',()=>{
+ const {externalCheckpoint,...base}=plan;const two={...base,policy:'two-system-async',gasCheckpoint:externalCheckpoint};
+ assert.equal(contract.dryRun(two).ok,true);assert.equal(contract.dryRun(two).activationAllowed,false);
+ dryErr({...two,policy:'unknown'},'checkpoint mismatch');dryErr({...two,gasCheckpoint:null},'checkpoint mismatch');
+ dryErr({...two,distributorCheckpoint:null},'checkpoint mismatch');dryErr({...two,mode:'production'},'synthetic dry-run required');
+});
