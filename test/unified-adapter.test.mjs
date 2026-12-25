@@ -6,7 +6,7 @@ import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/unified-journal.mjs';
 
 const generation='a'.repeat(64),key='dedicated-unified-key'.repeat(2),token='viewer-token'.repeat(3);
-const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF',prodChallenge='UNIFIED_PRODUCTION_CHALLENGE';
+const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF',prodChallenge='UNIFIED_PRODUCTION_CHALLENGE',projectionChallenge='UNIFIED_PROJECTION_WITNESS_CHALLENGE',projectionBinding='UNIFIED_PROJECTION_WITNESS_BINDING';
 const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4000-8000-000000000002';
 const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
@@ -18,7 +18,7 @@ function fixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,prodChallenge].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:k===uploadKey?fault.uploadSet:k===cutoverState?fault.cutoverSet:fault.prodSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,prodChallenge,projectionChallenge,projectionBinding].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:k===uploadKey?fault.uploadSet:k===cutoverState?fault.cutoverSet:k===prodChallenge?fault.prodSet:k===projectionChallenge?fault.projectionSet:fault.bindingSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -582,4 +582,125 @@ test('production proof binding, pin, challenge write and config errors cannot op
  f.values.whiteboard_pending_post=JSON.stringify({fileId:'pending'});err(challenge(),'production admission forbidden');delete f.values.whiteboard_pending_post;
  const saved=f.values.UNIFIED_PRODUCTION_KEY;f.values.UNIFIED_PRODUCTION_KEY=token;err(challenge(),'production admission forbidden');f.values.UNIFIED_PRODUCTION_KEY=saved;
  delete f.values.UNIFIED_PRODUCTION_GATE;err(challenge(),'production admission forbidden');assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'frozen');
+});
+
+function projectionFixture(f=fixture({jwt:true})){
+ const identity={scope,generation,owner:ownerId,hostDigest:id(40),writerDirectoryDigest:id(41),proofDigest:id(42)};
+ const genesis=f.model.initialize(f.snapshot()).envelope;
+ Object.assign(f.values,{TRANSPORT_SCOPE:scope,UNIFIED_PROJECTION_WITNESS_TEST:'true',UNIFIED_PROJECTION_WITNESS_IDENTITY:JSON.stringify(identity),
+  UNIFIED_PROJECTION_WITNESS_JWK:JSON.stringify(witnessJwk),UNIFIED_PROJECTION_WITNESS_GENESIS:genesis.digest});
+ const candidate=(head,op)=>{const r=f.model.apply(head,op);assert.equal(r.ok,true);return {op,receipt:r.receipt,digest:r.envelope.digest,envelope:r.envelope};};
+ const fields=x=>({op:x.op,receipt:x.receipt,digest:x.digest});
+ const challenge=(x,extra={})=>f.post('journal_projection_challenge',{...fields(x),...extra});
+ const payload=c=>({version:1,purpose:'projection',audience:'whiteboard-production',nonce:c.nonce,iat:Date.now(),exp:Date.now()+30000,...identity,previous:c.previous,checkpoint:c.checkpoint,opId:c.opId});
+ const jws=(value,header={alg:'RS256',typ:'whiteboard-witness+jws',kid},privateKey=witness.privateKey)=>{
+  const message=Buffer.from(JSON.stringify(header)).toString('base64url')+'.'+Buffer.from(JSON.stringify(value)).toString('base64url');
+  return message+'.'+sign('sha256',Buffer.from(message),privateKey).toString('base64url');
+ };
+ const project=(x,attestation)=>f.post('journal_project',{...fields(x),attestation});
+ const attest=(x)=>jws(payload(ok(challenge(x))));
+ return {f,identity,genesis,candidate,fields,challenge,payload,jws,project,attest};
+}
+test('synthetic witnessed projection requires a fresh independently signed exact accepted CAS row, even for duplicates',()=>{
+ const x=projectionFixture(),{f,genesis,challenge,candidate,payload,jws,project,attest}=x;
+ const initial=ok(f.init());assert.equal(initial.mode,'staging-synthetic-witnessed');assert.equal(initial.confirmed.digest,genesis.digest);
+ assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'unified');
+ const op=f.publish(genesis,1,'first'),a=candidate(genesis,op);
+ const p=ok(f.post('journal_pending_accept',{op,expectedRevision:0},{token}));assert.equal(p.pending,true);assert.equal(p.confirmed.digest,genesis.digest);
+ err(project(a),'projection challenge unavailable');assert.equal(ok(f.post('journal_read')).confirmed.digest,genesis.digest);
+ err(f.post('journal_projection_challenge',x.fields(a),{token}),'unified forbidden');
+ err(challenge(a,{owner:otherOwner}),'writer claim required');
+ err(challenge(a,{digest:id(9)}),'projection receipt mismatch');
+ err(challenge(a,{op:{...op,expectedDigest:id(9)}}),'snapshot conflict');
+ const c=ok(challenge(a));assert.deepEqual(c.previous,{seq:0,digest:genesis.digest});assert.deepEqual(c.checkpoint,{seq:1,digest:a.digest});assert.equal(c.opId,op.opId);
+ const good=payload(c);
+ for(const altered of [{nonce:id(7)},{purpose:'commit'},{scope:id(8)},{generation:id(8)},{owner:otherOwner},{hostDigest:id(8)},{previous:{seq:0,digest:id(8)}},{checkpoint:{seq:1,digest:id(8)}},{opId:opId(8)},{extra:true},{exp:Date.now()-1}]){
+  err(project(a,jws({...good,...altered})),'projection attestation rejected');
+  assert.equal(ok(f.post('journal_read')).confirmed.digest,genesis.digest);
+ }
+ err(project(a,jws(good,undefined,otherWitness.privateKey)),'projection attestation rejected');
+ const signed=jws(good),first=ok(project(a,signed));assert.equal(first.confirmed.digest,a.digest);assert.equal(first.pendingCount,0);
+ err(project(a,signed),'projection challenge unavailable');
+ const b=candidate(a.envelope,f.publish(a.envelope,2,'second'));
+ ok(project(b,attest(b)));
+ // Independent projection signer may reattest an older accepted row. A
+ // fresh nonce validates the original receipt without advancing head again.
+ const duplicate=ok(project(a,attest(a)));assert.equal(duplicate.duplicate,true);assert.equal(duplicate.digest,a.digest);assert.equal(duplicate.confirmed.digest,b.digest);
+ assert.equal(ok(f.post('journal_read')).confirmed.state.seq,2);
+ err(f.post('journal_release',{expectedSeq:2,expectedDigest:b.digest}),'projection witness release forbidden');
+});
+test('witnessed projection handles one-use challenge and ambiguous writes without unsafe pointer advance',()=>{
+ const x=projectionFixture(),{f,genesis,challenge,candidate,payload,jws,project}=x;ok(f.init());
+ const a=candidate(genesis,f.publish(genesis,1,'first')),b=candidate(genesis,f.publish(genesis,2,'competing'));
+ f.fault.projectionSet='before';err(challenge(a),'projection challenge unconfirmed');delete f.fault.projectionSet;
+ f.fault.uuid='bad';err(challenge(a),'journal unavailable');delete f.fault.uuid;
+ f.fault.projectionSet='after';const first=ok(challenge(a));delete f.fault.projectionSet;
+ const replaced=ok(challenge(b));err(project(a,jws(payload(first))),'projection challenge unavailable');
+ err(project(b,jws(payload(first))),'projection attestation rejected');
+ const current=ok(challenge(a)),signed=jws(payload(current)),old=f.values[pointer];
+ f.fault.projectionSet='before';err(project(a,signed),'projection challenge consume unconfirmed');assert.equal(f.values[pointer],old);
+ f.fault.projectionSet='after';f.fault.set='before';err(project(a,signed),'journal commit unconfirmed');assert.equal(f.values[pointer],old);
+ err(project(a,signed),'projection challenge unavailable');
+ f.fault.set='after';const fresh=ok(challenge(a)),done=ok(project(a,jws(payload(fresh))));assert.equal(done.confirmed.digest,a.digest);
+ err(project(b,jws(payload(replaced))),'snapshot conflict');
+ delete f.fault.set;delete f.fault.projectionSet;
+ const duplicate=ok(project(a,jws(payload(ok(challenge(a))))));assert.equal(duplicate.duplicate,true);
+ assert.equal(duplicate.confirmed.digest,a.digest);
+});
+test('projection witness gate is synthetic-only, owner/genesis-bound and cannot adopt ordinary stage',()=>{
+ const x=projectionFixture(),{f,genesis}=x;
+ err(f.post('journal_read'),'projection witness owner required');err(f.claim(otherOwner),'projection witness owner required');
+ const original=f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY;
+ for(const value of [null,{...x.identity,scope:id(8)},{...x.identity,owner:'bad'},{...x.identity,hostDigest:'bad'},{...x.identity,generation:id(8)}]){
+  f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY=JSON.stringify(value);err(f.claim(),'unified forbidden');assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'frozen');
+ }
+ f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY=original;
+ f.values.UNIFIED_PROJECTION_WITNESS_TEST='false';err(f.claim(),'unified forbidden');f.values.UNIFIED_PROJECTION_WITNESS_TEST='true';
+ const priorGenesis=f.values.UNIFIED_PROJECTION_WITNESS_GENESIS;f.values.UNIFIED_PROJECTION_WITNESS_GENESIS='invalid';err(f.claim(),'unified forbidden');f.values.UNIFIED_PROJECTION_WITNESS_GENESIS=priorGenesis;
+ f.fault.project='some-real-script-id';f.values.UNIFIED_JOURNAL_STAGING_SCRIPT_ID=f.fault.project;err(f.claim(),'unified forbidden');delete f.fault.project;f.values.UNIFIED_JOURNAL_STAGING_SCRIPT_ID=stage;
+ f.fault.bindingSet='before';err(f.claim(),'projection witness binding unconfirmed');assert.equal(f.values[claimKey],undefined);
+ f.fault.bindingSet='after';ok(f.claim());delete f.fault.bindingSet;
+ err(f.post('journal_init',{snapshot:f.snapshot([f.record(1,10)])}),'projection genesis mismatch');
+ err(f.post('journal_bootstrap_begin',{expectedDigest:id(9),totalChars:10,totalChunks:1}),'projection genesis mismatch');
+ const u=uploadFixture(f);ok(u.begin());ok(u.chunk(0));assert.equal(ok(u.seal()).mode,'staging-synthetic-witnessed');
+ f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY=JSON.stringify({...x.identity,proofDigest:id(77)});err(f.post('journal_read'),'unified forbidden');f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY=original;
+ const binding=f.values[projectionBinding];delete f.values[projectionBinding];err(f.post('journal_read'),'unified forbidden');f.values[projectionBinding]=binding;
+ const g=fixture({jwt:true});ok(g.init());err(g.post('journal_projection_challenge'),'invalid unified action');projectionFixture(g);err(g.post('journal_read'),'unified forbidden');
+ assert.equal(f.values[pointer]!==undefined,true);assert.equal(genesis.digest,ok(f.post('journal_read')).confirmed.digest);
+});
+test('projection witness refuses missing pins and corrupted original predecessor metadata',()=>{
+ const x=projectionFixture(),{f,genesis,candidate,challenge,project,attest}=x;
+ const savedIdentity=f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY,savedJwk=f.values.UNIFIED_PROJECTION_WITNESS_JWK;
+ delete f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY;err(f.claim(),'unified forbidden');f.values.UNIFIED_PROJECTION_WITNESS_IDENTITY=savedIdentity;
+ delete f.values.UNIFIED_PROJECTION_WITNESS_JWK;err(f.claim(),'unified forbidden');f.values.UNIFIED_PROJECTION_WITNESS_JWK=savedJwk;
+ ok(f.init());const a=candidate(genesis,f.publish(genesis,1,'first'));ok(project(a,attest(a)));
+ const b=candidate(a.envelope,f.publish(a.envelope,2,'second'));ok(project(b,attest(b)));
+ const file=f.file(),raw=file.raw,ptr=JSON.parse(f.values[pointer]),manifest=JSON.parse(raw);
+ manifest.genesisDigest=id(99);file.raw=JSON.stringify(manifest);f.values[pointer]=JSON.stringify({...ptr,digest:hash(manifest)});
+ err(f.post('journal_read'),'projection genesis mismatch');assert.equal(ok(f.post('transport_mode',{}, {token})).mode,'frozen');
+ manifest.genesisDigest=genesis.digest;manifest.projected[0].digest=id(98);file.raw=JSON.stringify(manifest);f.values[pointer]=JSON.stringify({...ptr,digest:hash(manifest)});
+ err(challenge(b),'projection previous mismatch');
+ file.raw=raw;f.values[pointer]=JSON.stringify(ptr);assert.equal(ok(f.post('journal_read')).confirmed.digest,b.digest);
+});
+test('read-only projection probe validates dedicated endpoint before claim without mutating anything',()=>{
+ const ordinary=fixture();err(ordinary.post('journal_projection_probe'),'invalid unified action');
+ assert.equal(ordinary.values[claimKey],undefined);assert.equal(ordinary.calls.allocated,0);
+ const {f,genesis}=projectionFixture(),initial=structuredClone(f.values);
+ err(f.post('journal_projection_probe',{}, {token}),'unified forbidden');
+ err(f.post('journal_projection_probe',{owner:otherOwner}),'projection witness authority mismatch');
+ const expected={ok:true,mode:'staging-synthetic-witnessed',generation,owner:ownerId,genesisDigest:genesis.digest};
+ assert.deepEqual(ok(f.post('journal_projection_probe')),expected);
+ assert.deepEqual(f.values,initial);assert.equal(f.calls.allocated,0);
+ f.folder.getSharingAccess=()=> 'ANYONE';err(f.post('journal_projection_probe'),'journal unavailable');f.folder.getSharingAccess=()=> 'PRIVATE';
+ ok(f.init());const snapshot=structuredClone(f.values),allocated=f.calls.allocated;
+ assert.deepEqual(ok(f.post('journal_projection_probe')),expected);assert.deepEqual(f.values,snapshot);assert.equal(f.calls.allocated,allocated);
+ delete f.values[claimKey];err(f.post('journal_projection_probe'),'projection witness authority mismatch');
+ f.values[claimKey]=JSON.stringify({...JSON.parse(snapshot[claimKey]),owner:otherOwner});err(f.post('journal_projection_probe'),'projection witness authority mismatch');
+ f.values[claimKey]=snapshot[claimKey];
+ // A valid non-genesis head with mismatching historic genesis is refused by
+ // the probe just as it would be by projection or mode discovery.
+ const x=projectionFixture();ok(x.f.init());const row=x.candidate(x.genesis,x.f.publish(x.genesis,1,'first'));ok(x.project(row,x.attest(row)));
+ const file=x.f.file(),old=JSON.parse(file.raw),oldPtr=JSON.parse(x.f.values[pointer]);
+ old.genesisDigest=id(99);file.raw=JSON.stringify(old);x.f.values[pointer]=JSON.stringify({...oldPtr,digest:hash(old)});
+ err(x.f.post('journal_projection_probe'),'projection witness authority mismatch');
 });
