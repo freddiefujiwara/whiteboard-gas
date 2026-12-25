@@ -94,3 +94,16 @@ See the [storage contract and cutover guardrails](prototype/UNIFIED-JOURNAL.md).
 Run `node --test test/unified-journal.test.mjs` for synthetic tests.
 No production/staging API, deployment behavior, or script property changes
 are introduced.
+
+### Unified journal pending fallback (local prototype)
+The [pending fallback contract](prototype/PENDING-FALLBACK.md) extends the
+proposed unified journal with offline publish/edit/delete intent acceptance
+without giving GAS confirmed write authority.
+Run `node --test test/pending-fallback.test.mjs` for synthetic checks.
+The prototype is excluded from Apps Script deployment; no current API changes.
+
+The revised prototype defines latest exclusively as the chronological
+history tail (null if empty); it never persists a separate latest/live ID.
+New publication/insertion appends, editing preserves order and deleting
+derives latest again. Display selection is separate ephemeral viewer state.
+The existing deployed legacy API above remains unchanged.
