@@ -86,3 +86,11 @@ History requires the existing 32+ character `VIEW_TOKEN`; there is no public his
 先に GAS をデプロイし、次に Pages をデプロイします。更新前の Pages に限り有効な Google ID トークンを直接確認する従来APIも使えますが、旧独自管理者トークンは受け付けません。
 
 `JwtLibrary.js` は `npm ci && npm run build:gas` で再生成する配布用ファイルです。依存のライセンスは `LICENSE.node-forge` にあります。同梱するため、既存の GitHub Actions はマージ後に自動デプロイできます。手動の `clasp push` の前にも再生成とテストを実行してください。
+
+### Unified record journal (local prototype)
+Phase 2 of the proposed unified live/history storage is a non-deployed
+reference model in [prototype/unified-journal.mjs](prototype/unified-journal.mjs).
+See the [storage contract and cutover guardrails](prototype/UNIFIED-JOURNAL.md).
+Run `node --test test/unified-journal.test.mjs` for synthetic tests.
+No production/staging API, deployment behavior, or script property changes
+are introduced.
