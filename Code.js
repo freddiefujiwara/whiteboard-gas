@@ -192,85 +192,11 @@ function magic_(p,id,body){
  return json_({ok:true,endpoint,viewToken,boardFileId:id});
 }
 
-// The key-management screen itself is served from GAS. The Pages
-// /whiteboard/magic/ route only hands over the shared login session
-// (in the fragment, which is never sent to the server) and redirects
-// here, so moving from viewing/posting to the key screen needs no
-// second login. All management calls still go through magicAdmin_,
-// which requires a canManage session or an allowlisted Google proof;
-// a magic link alone is rejected there.
-function keyPage_(p){
- const configured=p.getProperty('BOARD_PAGE_URL')||'';
- const boardUrl=/^https:\/\/[^\s"'<>]+$/.test(configured)?configured:'https://freddiefujiwara.com/whiteboard/';
- const endpoint=ScriptApp.getService().getUrl()||'';
- const html='<!doctype html><html lang="ja"><head><meta charset="UTF-8">'
- +'<meta name="viewport" content="width=device-width,initial-scale=1">'
- +'<meta name="referrer" content="no-referrer"><title>ホワイトボード マジックリンク管理</title>'
- +'<style>*{box-sizing:border-box}html,body{margin:0;background:#eef3f8;color:#142e4d;font:16px system-ui,sans-serif}'
- +'.wb-header{display:flex;justify-content:space-between;align-items:center;gap:6px;height:42px;padding:4px 8px;background:#fff;border-bottom:1px solid #c9d7e7;flex-wrap:nowrap;overflow:hidden}'
- +'.wb-head-left,.wb-head-right{display:flex;align-items:center;gap:4px;flex-wrap:nowrap;min-width:0}.wb-head-left{flex-shrink:0}.wb-head-right{justify-content:flex-end;flex:1}'
- +'.wb-header strong{font-size:14px;white-space:nowrap}.wb-tabs{display:flex;gap:3px;flex-shrink:0}'
- +'.hb{font:inherit;font-size:11px;line-height:1;color:#184d74;background:#fff;border:1px solid #a7c9e6;border-radius:4px;padding:0 6px;height:30px;min-width:30px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;white-space:nowrap;touch-action:manipulation;flex-shrink:0;text-decoration:none}'
- +'.tab{width:38px;padding:0}.tab[aria-current="page"]{background:#184d74;color:#fff;border-color:#184d74}'
- +'#status{font-size:12px;color:#47627f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}'
- +'@media(max-width:600px){.wb-header{padding:4px}.wb-head-left,.wb-head-right{gap:3px}.wb-header strong{display:none}.tab{width:32px}.hb{min-width:26px;padding:0 4px}}'
- +'@media(max-width:360px){#status{display:none}}main{max-width:840px;margin:auto;padding:16px}h1{font-size:1.25rem;margin:8px 0}'
- +'section{background:#fff;border:1px solid #c9d7e7;border-radius:8px;padding:16px;margin:12px 0}'
- +'button{font:inherit;margin:5px 5px 5px 0;padding:10px 16px;border-radius:4px;border:1px solid #184d74;background:#184d74;color:#fff;cursor:pointer}'
- +'button:disabled{opacity:.35;cursor:default}button.danger{background:#9e3232;border-color:#9e3232}[hidden]{display:none!important}p{line-height:1.6}</style></head><body>'
- +'<header class="wb-header"><div class="wb-head-left"><strong aria-label="ホワイトボード">板</strong>'
- +'<nav class="wb-tabs" aria-label="画面"><a class="hb tab" href="'+boardUrl+'">表示</a>'
- +'<a class="hb tab" href="'+boardUrl+'post/">投稿</a>'
- +'<a class="hb tab" href="#" aria-current="page" title="マジックリンク管理" aria-label="マジックリンク管理">鍵</a></nav></div>'
- +'<div class="wb-head-right"><span id="status" role="status">準備中</span></div></header>'
- +'<main><h1>マジックリンク管理</h1>'
- +'<p>表示・投稿と同じ許可リストのGoogleアカウントでログインした人だけが管理できます。共有リンクだけでは管理できません。</p>'
- +'<section id="management" hidden><h2 id="state"></h2><button id="copy-link">マジックリンクをコピー</button>'
- +'<p>1つのリンクで表示と投稿ができます。</p>'
- +'<button id="issue">発行</button><button id="rotate" class="danger">再発行</button><button id="revoke" class="danger">無効化</button>'
- +'<p>再発行・無効化すると以前のリンクでは新たにログインできなくなります。すでにログイン中の端末のセッションは引き続き有効です。</p></section></main>'
- +'<script>var ENDPOINT='+JSON.stringify(endpoint)+',BOARD_URL='+JSON.stringify(boardUrl)+';'
- +'var session=new URLSearchParams(location.hash.slice(1)).get("session");'
- +'history.replaceState(null,"",location.pathname+location.search);'
- +'var token=null,busy=false;'
- +'function el(id){return document.getElementById(id)}'
- +'function refresh(){el("management").hidden=!session;el("state").textContent=token?"発行済み":"未発行";'
- +'el("copy-link").disabled=busy||!token;el("issue").disabled=busy||!!token;'
- +'el("rotate").disabled=busy||!token;el("revoke").disabled=busy||!token}'
- +'function accept(r){if(r.active===true&&typeof r.token==="string"&&r.token.length>=32)token=r.token;'
- +'else if(r.active===false&&r.token===null)token=null;else throw Error("invalid")}'
- +'function request(action,fields){var body={action:action,sessionToken:session};'
- +'for(var k in fields||{})body[k]=fields[k];'
- +'return fetch(ENDPOINT||location.href.split("?")[0],{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(body)})'
- +'.then(function(r){return r.json()}).then(function(d){if(!d||d.ok!==true)throw Error(d&&d.error||"failed");return d})}'
- +'function lock(msg){session=null;token=null;busy=false;el("status").textContent=msg;refresh()}'
- +'function load(){if(!session){lock("鍵の管理にはGoogleログインが必要です。表示画面からログインしてください。");return}'
- +'el("status").textContent="セッション確認中";refresh();'
- +'request("magic_admin_status").then(function(r){accept(r);el("status").textContent="認証済み";refresh()})'
- +'.catch(function(){lock("管理できません。表示画面でGoogleログインしてから開いてください。")})}'
- +'function mutate(action){if(busy||(action==="issue"?!!token:!token))return;'
- +'if(action!=="issue"&&!confirm(action==="rotate"?"旧リンクを無効にして再発行しますか？":"既存リンクを無効化しますか？"))return;'
- +'busy=true;refresh();el("status").textContent="処理中…";'
- +'var fields={expectedToken:token};'
- +'if(action!=="revoke")fields.newToken=Array.from(crypto.getRandomValues(new Uint8Array(32)),function(v){return v.toString(16).padStart(2,"0")}).join("");'
- +'request("magic_admin_"+action,fields).then(function(r){accept(r);busy=false;'
- +'el("status").textContent=action==="revoke"?"リンクを無効化しました":"リンクを発行しました";refresh()})'
- +'.catch(function(){request("magic_admin_status").then(function(r){accept(r);busy=false;'
- +'el("status").textContent="操作結果を確認できませんでした。現在の状態を表示しています。";refresh()})'
- +'.catch(function(){lock("操作結果を確認できません。表示画面でGoogleログインして状態を確認してください。")})})}'
- +'el("copy-link").addEventListener("click",function(){if(!token||busy)return;'
- +'navigator.clipboard.writeText(BOARD_URL+"#magic="+token).then(function(){el("status").textContent="リンクをコピーしました"})'
- +'.catch(function(){el("status").textContent="リンクをコピーできませんでした"})});'
- +'["issue","rotate","revoke"].forEach(function(a){el(a).addEventListener("click",function(){mutate(a)})});'
- +'load();<\/script></body></html>';
- return HtmlService.createHtmlOutput(html).setTitle('ホワイトボード マジックリンク管理')
-  .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
-}
-
 function doGet(e) {
  try {
   const {p,id}=config_();
-  if(e?.parameter?.page==='magic')return keyPage_(p);
+  // The retired management page must not fall through to the board GET.
+  if(e?.parameter?.page==='magic')return json_({ok:false,error:'not found'});
   if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});
   const cur=loadBoard_(p,id);
   if(e?.parameter?.after===cur.rev)return json_({ok:true,rev:cur.rev,unchanged:true});
