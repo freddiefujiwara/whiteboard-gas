@@ -194,9 +194,10 @@ function magic_(p,id,body){
 
 // Explicit rehearsal configuration is fail-closed; completely absent
 // settings preserve the ordinary legacy and staging runtime.
+const unifiedProductionConfigured_=p=>['UNIFIED_PRODUCTION_GATE','UNIFIED_PRODUCTION_SCRIPT_ID','UNIFIED_PRODUCTION_KEY','UNIFIED_PRODUCTION_EXPECTED','UNIFIED_PRODUCTION_WITNESS_JWK','UNIFIED_PRODUCTION_CHALLENGE'].some(k=>p.getProperty(k)!=null)||(p.getProperty('UNIFIED_JOURNAL_ENV')==='production'&&p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true');
 const unifiedCutoverConfigured_=p=>['UNIFIED_CUTOVER_REHEARSAL','UNIFIED_CUTOVER_STATE','UNIFIED_CUTOVER_PROOF'].some(k=>p.getProperty(k)!=null);
-const legacyCutoverRead_=(p,body,old,anonymous=false)=>unifiedCutoverConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):old();
-const legacyCutoverReadLocked_=(p,body,old)=>unifiedCutoverConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):old();
+const legacyCutoverRead_=(p,body,old,anonymous=false)=>unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverRead_(p,body,old,anonymous):old();
+const legacyCutoverReadLocked_=(p,body,old)=>unifiedProductionConfigured_(p)?json_({ok:false,error:'transport frozen'}):unifiedCutoverConfigured_(p)?unifiedCutoverReadLocked_(p,body,old):old();
 function doGet(e) {
  try {
   const {p,id}=config_();
@@ -214,14 +215,16 @@ function doGet(e) {
 // same ScriptLock that an operator uses to fence the old writer. Every
 // board mutation rechecks this predicate after acquiring its own lock.
 function legacyWriterFenced_(p){
- return unifiedCutoverConfigured_(p)||p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
+ return unifiedProductionConfigured_(p)||unifiedCutoverConfigured_(p)||p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
 }
 function doPost(e) {
  let lock; try {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
+  if(['journal_production_challenge','journal_production_admission'].includes(body?.action))return unifiedProductionAdmission_(p,body);
   if(typeof body?.action==='string'&&body.action.startsWith('journal_'))return unifiedJournal_(p,body);
+  if(body?.action==='transport_mode')return transportMode_(p,body);
   if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='logout_session')return logout_(p,body.sessionToken);
   if(['magic_admin_status','magic_admin_issue','magic_admin_rotate','magic_admin_revoke'].includes(body?.action))return magicAdmin_(p,body);

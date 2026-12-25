@@ -15,7 +15,7 @@ function unifiedFence_(p){
   Boolean(p.getProperty('UNIFIED_JOURNAL_STAGING_SCRIPT_ID'))&&ScriptApp.getScriptId()===p.getProperty('UNIFIED_JOURNAL_STAGING_SCRIPT_ID');
 }
 function unifiedConfig_(p){
- if(!unifiedFence_(p))return null;
+ if(unifiedProductionConfigured_(p)||!unifiedFence_(p))return null;
  const generation=p.getProperty('UNIFIED_JOURNAL_GENERATION'),key=p.getProperty('UNIFIED_JOURNAL_KEY'),folderId=p.getProperty('UNIFIED_JOURNAL_FOLDER_ID');
  if(!unifiedId_(generation)||typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY'].some(k=>key===p.getProperty(k))||
     !folderId||folderId===p.getProperty(HISTORY_FOLDER_KEY_)||folderId===p.getProperty('BOARD_JSON_FILE_ID'))return null;
@@ -363,6 +363,112 @@ function unifiedJournal_(p,body){
  }
  let response;
  try{response=execute();}catch(_){response=unifiedError_('journal unavailable');}
+ finally{lock.releaseLock();}
+ return response;
+}
+
+// Board-viewer role scope is owner provisioned, never derived from a rotating
+// token. Existing clients do not call this discovery endpoint.
+function transportMode_(p,body){
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return unifiedError_('busy');
+ try{
+  const token=p.getProperty('VIEW_TOKEN'),scope=p.getProperty('TRANSPORT_SCOPE');
+  if(!token||token.length<32||body.token!==token)return unifiedError_('forbidden');
+  if(!unifiedId_(scope))return unifiedError_('transport scope unavailable');
+  const result=(mode,generation=null)=>json_({ok:true,mode,generation,scope});
+  if(unifiedProductionConfigured_(p))return result('frozen');
+  if(!unifiedCutoverConfigured_(p)&&!unifiedFence_(p))return result('legacy');
+  try{
+   const c=unifiedConfig_(p);
+   if(!c)return result('frozen');
+   const models=unifiedModels_(),m=unifiedLoad_(p,c,models),claim=unifiedClaimLoad_(p,c);
+   if(unifiedCutoverConfigured_(p)){
+    const x=unifiedCutoverContext_(p,c);
+    if(x.state.phase!=='active')return result('frozen');
+    unifiedCutoverHead_(x,c,m,claim,models);
+   }
+   if(!m||!claim?.owner)return result('frozen');
+   return result('unified',c.generation);
+  }catch(_){return result('frozen');}
+ }finally{lock.releaseLock();}
+}
+
+// Independent production attestation ingress: deliberately no activation.
+// It verifies fresh signed evidence, not a caller's boolean assertions.
+// The eventual commit witness/rollback fence must be enabled separately.
+const PRODUCTION_CHALLENGE_='UNIFIED_PRODUCTION_CHALLENGE';
+const productionIdentityKeys_=['scope','generation','owner','hostDigest','writerDirectoryDigest','proofDigest','legacyCaptureDigest','genesisDigest','legacyRevisionBase','phase','checkpoint'];
+const productionProofFlags_=['legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts','exclusiveOwner','independentHighWater'];
+const productionProofKeys_=['version','purpose','audience','nonce','iat','exp',...productionIdentityKeys_,...productionProofFlags_,'queues'];
+const productionMaxAge_=60000;
+function productionCheckpoint_(x){
+ return unifiedExact_(x,['seq','digest'])&&unifiedCounter_(x.seq)&&unifiedId_(x.digest);
+}
+function productionExpected_(x,scope){
+ return unifiedExact_(x,productionIdentityKeys_)&&x.scope===scope&&unifiedId_(x.scope)&&unifiedId_(x.generation)&&unifiedOwner_(x.owner)&&
+  ['hostDigest','writerDirectoryDigest','proofDigest','legacyCaptureDigest','genesisDigest'].every(k=>unifiedId_(x[k]))&&
+  unifiedCounter_(x.legacyRevisionBase)&&x.legacyRevisionBase>0&&x.legacyRevisionBase<9999999999999&&['fenced','active'].includes(x.phase)&&productionCheckpoint_(x.checkpoint)&&
+  (x.phase!=='fenced'||x.checkpoint.seq===0&&x.checkpoint.digest===x.genesisDigest)&&
+  (x.checkpoint.seq!==0||x.checkpoint.digest===x.genesisDigest);
+}
+function productionWitnessKey_(key){
+ if(!unifiedExact_(key,['e','kty','n'])||key.kty!=='RSA'||key.e!=='AQAB'||typeof key.n!=='string'||!/^[A-Za-z0-9_-]+$/.test(key.n)||key.n.length<342||key.n.length>683)return null;
+ const bytes=Utilities.base64DecodeWebSafe(key.n);
+ if(bytes.length<256||bytes.length>512||(bytes[0]&255)<128||!(bytes[bytes.length-1]&1)||Utilities.base64EncodeWebSafe(bytes).replace(/=+$/,'')!==key.n)return null;
+ const jwk={e:key.e,kty:'RSA',n:key.n};
+ return {jwk,kid:historyId_(jwk)};
+}
+function productionConfig_(p){
+ if(p.getProperty('UNIFIED_PRODUCTION_GATE')!=='true'||p.getProperty('UNIFIED_JOURNAL_ENV')!=='production'||p.getProperty('UNIFIED_JOURNAL_ENABLED')!=='true'||
+    !p.getProperty('UNIFIED_PRODUCTION_SCRIPT_ID')||p.getProperty('UNIFIED_PRODUCTION_SCRIPT_ID')!==ScriptApp.getScriptId()||unifiedCutoverConfigured_(p))return null;
+ const key=p.getProperty('UNIFIED_PRODUCTION_KEY'),scope=p.getProperty('TRANSPORT_SCOPE');
+ if(typeof key!=='string'||key.length<32||['VIEW_TOKEN','BOARD_WRITE_KEY','MAGIC_TOKEN','HISTORY_RESTORE_KEY','BOARD_TIMING_KEY','UNIFIED_JOURNAL_KEY'].some(k=>key===p.getProperty(k)))return null;
+ const expected=JSON.parse(p.getProperty('UNIFIED_PRODUCTION_EXPECTED')),witness=productionWitnessKey_(JSON.parse(p.getProperty('UNIFIED_PRODUCTION_WITNESS_JWK')));
+ if(!productionExpected_(expected,scope)||expected.generation!==p.getProperty('UNIFIED_JOURNAL_GENERATION')||!witness||JSON.parse(p.getProperty(FALLBACK_KEY_)||'null')?.fileId)return null;
+ return {key,expected,witness,binding:historyId_({expected,witness,keyDigest:historyId_(key),scriptId:ScriptApp.getScriptId()})};
+}
+const productionAuthorized_=(c,body)=>Boolean(c&&body.key===c.key&&body.owner===c.expected.owner&&body.generation===c.expected.generation);
+function productionChallenge_(p,c){
+ const nonce=(Utilities.getUuid()+Utilities.getUuid()).replace(/-/g,'');
+ if(!unifiedId_(nonce))throw Error('invalid challenge nonce');
+ const issuedAt=Date.now(),challenge={nonce,issuedAt,binding:c.binding,used:false},raw=JSON.stringify(challenge);
+ try{p.setProperty(PRODUCTION_CHALLENGE_,raw);}catch(_){}
+ return p.getProperty(PRODUCTION_CHALLENGE_)===raw?json_({ok:true,nonce,issuedAt,generation:c.expected.generation,owner:c.expected.owner,activationAllowed:false}):unifiedError_('production challenge unconfirmed');
+}
+function productionAttestation_(c,challenge,compact,now){
+ try{
+ if(typeof compact!=='string'||compact.length>12000)return false;
+ const parts=compact.split('.');
+ if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/.test(x)&&Utilities.base64EncodeWebSafe(Utilities.base64DecodeWebSafe(x)).replace(/=+$/,'')===x))return false;
+ const headerRaw=WhiteboardJwt.decode(parts[0]),payloadRaw=WhiteboardJwt.decode(parts[1]),header=JSON.parse(headerRaw),payload=JSON.parse(payloadRaw);
+ if(JSON.stringify(header)!==headerRaw||JSON.stringify(payload)!==payloadRaw)return false;
+ if(!unifiedExact_(header,['alg','typ','kid'])||header.alg!=='RS256'||header.typ!=='whiteboard-witness+jws'||header.kid!==c.witness.kid)return false;
+ if(!unifiedExact_(payload,productionProofKeys_)||payload.version!==1||payload.purpose!=='cutover-admission'||payload.audience!=='whiteboard-production'||payload.nonce!==challenge.nonce||
+  !unifiedCounter_(payload.iat)||!unifiedCounter_(payload.exp)||payload.exp<=now||payload.exp<=payload.iat||payload.exp-payload.iat>productionMaxAge_||payload.iat<challenge.issuedAt-5000||payload.iat>now+5000||
+  !productionProofFlags_.every(k=>payload[k]===true)||!unifiedExact_(payload.queues,unifiedCutoverQueues_)||!unifiedCutoverQueues_.every(k=>payload.queues[k]===0))return false;
+ // Checkpoint ordering in JSON is not semantic; validate fields explicitly.
+ if(!productionIdentityKeys_.every(k=>k==='checkpoint'?productionCheckpoint_(payload.checkpoint)&&payload.checkpoint.seq===c.expected.checkpoint.seq&&payload.checkpoint.digest===c.expected.checkpoint.digest:payload[k]===c.expected[k]))return false;
+ return WhiteboardJwt.verify(c.witness.jwk,parts[0]+'.'+parts[1],parts[2])===true;
+ }catch(_){return false;}
+}
+function productionAdmit_(p,c,body){
+ const challenge=JSON.parse(p.getProperty(PRODUCTION_CHALLENGE_)||'null'),now=Date.now();
+ if(!unifiedExact_(challenge,['nonce','issuedAt','binding','used'])||!unifiedId_(challenge.nonce)||!unifiedCounter_(challenge.issuedAt)||challenge.issuedAt>now||now-challenge.issuedAt>=productionMaxAge_||challenge.binding!==c.binding||challenge.used!==false)return unifiedError_('production challenge unavailable');
+ if(!productionAttestation_(c,challenge,body.attestation,now))return unifiedError_('production attestation rejected');
+ const used=JSON.stringify({...challenge,used:true});
+ try{p.setProperty(PRODUCTION_CHALLENGE_,used);}catch(_){}
+ if(p.getProperty(PRODUCTION_CHALLENGE_)!==used)return unifiedError_('production admission unconfirmed');
+ return json_({ok:true,verified:true,mode:'frozen',activationAllowed:false,generation:c.expected.generation,owner:c.expected.owner,checkpoint:c.expected.checkpoint});
+}
+function unifiedProductionAdmission_(p,body){
+ const lock=LockService.getScriptLock();
+ if(!lock.tryLock(1500))return unifiedError_('busy');
+ let response;
+ try{
+  const c=productionConfig_(p);
+  response=!productionAuthorized_(c,body)?unifiedError_('production admission forbidden'):body.action==='journal_production_challenge'?productionChallenge_(p,c):productionAdmit_(p,c,body);
+ }catch(_){response=unifiedError_('production admission unavailable');}
  finally{lock.releaseLock();}
  return response;
 }
