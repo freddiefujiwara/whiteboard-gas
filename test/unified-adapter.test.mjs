@@ -6,7 +6,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/unified-journal.mjs';
 
 const generation='a'.repeat(64),key='dedicated-unified-key'.repeat(2),token='viewer-token'.repeat(3);
-const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM';
+const stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP';
 const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4000-8000-000000000002';
 const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
@@ -18,9 +18,9 @@ function fixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey].includes(k));const mode=k===pointer?fault.set:k===claimKey?fault.claimSet:fault.uploadSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
-  assert.match(name,/^unified-journal-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
+  assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
   const fileId='f'+(++calls.allocated),file=resource({name,raw,getId:()=>fileId,getName:()=>file.name,getBlob:()=>({getDataAsString:()=>file.raw}),
    getParents:()=>{let used=false;return {hasNext:()=>!used,next:()=>{used=true;return {getId:()=>file.parent};}};},
@@ -325,4 +325,82 @@ test('all legacy board mutations recheck the stage fence after ScriptLock acquis
  assert.deepEqual(f.post('fallback_get',{}, {token}),{ok:true,pending:null});
  assert.deepEqual(f.post('history_list',{}, {token}),{ok:true,entries:[]});
  assert.equal(f.calls.released,1);assert.equal(f.calls.allocated,0);
+});
+
+function uploadFixture(f,records=[],tombstones=[]){
+ const snapshot=f.snapshot(records,tombstones),data=JSON.stringify(snapshot),result=f.model.initialize(snapshot);
+ assert.equal(result.ok,true);const expectedDigest=result.envelope.digest;
+ const chunks=[];for(let i=0;i<data.length;){let end=Math.min(i+60000,data.length);if(/[\uD800-\uDBFF]$/.test(data.slice(i,end)))end--;chunks.push(data.slice(i,end));i=end;}
+ const metadata={expectedDigest,totalChunks:chunks.length,totalChars:data.length};
+ return {snapshot,data,chunks,metadata,expectedDigest,begin:()=>f.post('journal_bootstrap_begin',metadata),chunk:(index,extra={})=>f.post('journal_bootstrap_chunk',{expectedDigest,index,data:chunks[index],...extra}),seal:()=>f.post('journal_bootstrap_seal',{expectedDigest})};
+}
+test('actual doPost uploads >564k synthetic snapshot in order, no canonical manifest until seal, exact replay',()=>{
+ const f=fixture();ok(f.claim());
+ const records=Array.from({length:16},(_,i)=>{
+  const r=f.record(i+1,i+1),b=JSON.parse(JSON.stringify(f.context.validate_({schema:1,demo:true,objects:[{id:'image',type:'image',x:0,y:0,w:100,h:20,text:'合成😀',src:'data:image/png;base64,'+'A'.repeat(40000)}]})));
+  return {...r,board:b,contentId:hash(b)};
+ });
+ const u=uploadFixture(f,records,[{id:id(999),kind:'legacy',marker:'1'}]);assert.ok(u.data.length>564443);
+ err(f.post('journal_init',{snapshot:u.snapshot}),'invalid request');
+ const begin=ok(u.begin());assert.equal(begin.nextIndex,0);assert.equal(begin.duplicate,false);
+ assert.equal(ok(u.begin()).duplicate,true);
+ err(f.post('journal_init',{snapshot:f.snapshot()}),'bootstrap in progress');
+ err(u.seal(),'bootstrap incomplete');err(u.chunk(1),'bootstrap chunk out of order');
+ for(let i=0;i<u.chunks.length;i++){
+  const accepted=ok(u.chunk(i));assert.equal(accepted.nextIndex,i+1);assert.equal(f.values[pointer],undefined);
+  assert.equal(ok(u.chunk(i)).duplicate,true);
+  err(u.chunk(i,{data:'different'}),'bootstrap chunk conflict');
+  err(f.post('journal_read'),'journal not initialized');
+  err(f.post('journal_pending_read',{}, {token}),'journal not initialized');
+ }
+ const sealed=ok(u.seal());assert.equal(sealed.confirmed.digest,u.expectedDigest);assert.deepEqual(sealed.confirmed.state.records,records);assert.equal(sealed.latestId,records.at(-1).id);
+ assert.equal(ok(u.begin()).sealed,true);assert.equal(ok(u.seal()).confirmed.digest,u.expectedDigest);err(u.chunk(0),'journal already initialized');
+ const committed=f.values[pointer];assert.equal(ok(f.post('journal_read')).confirmed.digest,u.expectedDigest);assert.equal(f.values[pointer],committed);
+});
+test('bootstrap request gates, incomplete uploads and conflicting reservation never change manifest',()=>{
+ const f=fixture(),u=uploadFixture(f);
+ err(u.begin(),'writer claim required');ok(f.claim());
+ err(f.post('journal_bootstrap_begin',u.metadata,{token,owner:ownerId}),'unified forbidden');
+ err(f.post('journal_bootstrap_begin',{...u.metadata,owner:otherOwner}),'writer claim required');
+ err(f.post('journal_bootstrap_begin',{...u.metadata,generation:id(8)}),'unified forbidden');
+ err(f.post('journal_bootstrap_begin',{...u.metadata,expectedDigest:'bad'}),'invalid bootstrap digest');
+ for(const fields of [{totalChars:0},{totalChars:9000000},{totalChunks:0},{totalChunks:257},{totalChunks:2,totalChars:1},{totalChunks:1,totalChars:60001}])err(f.post('journal_bootstrap_begin',{...u.metadata,...fields}),'invalid bootstrap size');
+ err(u.chunk(0),'bootstrap reservation conflict');err(u.seal(),'bootstrap reservation conflict');ok(u.begin());
+ err(f.post('journal_bootstrap_begin',{...u.metadata,expectedDigest:id(99)}),'bootstrap reservation conflict');
+ err(u.chunk(0,{expectedDigest:id(99)}),'bootstrap reservation conflict');
+ for(const fields of [{index:-1},{index:1},{data:0},{data:''},{data:'a'.repeat(60001)},{data:'\ud800'},{data:'\udc00'}])err(u.chunk(0,fields),'invalid bootstrap chunk');
+ err(u.chunk(0,{data:'x'}),'invalid bootstrap length');err(u.chunk(0,{data:u.data+'x'}),'invalid bootstrap length');
+ err(f.post('journal_release',{expectedSeq:0,expectedDigest:u.expectedDigest}),'writer release not settled');
+ f.fault.beforeLock=()=>{f.values.UNIFIED_JOURNAL_ENABLED='false';};err(u.chunk(0),'unified forbidden');delete f.fault.beforeLock;f.values.UNIFIED_JOURNAL_ENABLED='true';
+ assert.equal(f.values[pointer],undefined);assert.equal(ok(u.begin()).nextIndex,0);
+});
+test('bootstrap uncertain writes resume and invalid snapshot or corrupt chunk fail closed',()=>{
+ const f=fixture(),u=uploadFixture(f);ok(f.claim());
+ f.fault.uploadSet='before';err(u.begin(),'bootstrap commit unconfirmed');assert.equal(f.values[uploadKey],undefined);
+ f.fault.uploadSet='after';ok(u.begin());f.fault.uploadSet='before';err(u.chunk(0),'bootstrap commit unconfirmed');assert.equal(ok(u.begin()).nextIndex,0);
+ f.fault.uploadSet='after';ok(u.chunk(0));assert.equal(ok(u.begin()).nextIndex,1);
+ const index=f.files.get(JSON.parse(f.values[uploadKey]).fileId),chunk=f.files.get(JSON.parse(index.raw).chunks[0].ref.fileId),original=chunk.raw;
+ chunk.raw+=' ';err(u.seal(),'journal unavailable');chunk.raw=original;
+ f.fault.set='before';err(u.seal(),'journal commit unconfirmed');assert.equal(f.values[pointer],undefined);
+ f.fault.set='after';ok(u.seal());assert.equal(ok(u.seal()).confirmed.digest,u.expectedDigest);
+ for(const data of ['{'.repeat(u.data.length),JSON.stringify({...u.snapshot,complete:false}),JSON.stringify({...u.snapshot,generation:id(8)}),u.data]){
+  const g=fixture();ok(g.claim());const expectedDigest=id(99);ok(g.post('journal_bootstrap_begin',{expectedDigest,totalChars:data.length,totalChunks:1}));
+  ok(g.post('journal_bootstrap_chunk',{expectedDigest,index:0,data}));err(g.post('journal_bootstrap_seal',{expectedDigest}),'invalid bootstrap snapshot');assert.equal(g.values[pointer],undefined);
+ }
+});
+test('bootstrap private upload references and tampered index fail closed; existing journal is immutable',()=>{
+ const f=fixture(),u=uploadFixture(f);ok(f.claim());
+ f.fault.filePrivate=true;err(u.begin(),'journal unavailable');delete f.fault.filePrivate;
+ ok(u.begin());const saved=f.values[uploadKey],pointerRef=JSON.parse(saved),index=f.files.get(pointerRef.fileId);
+ f.values[uploadKey]='{}';err(u.begin(),'journal unavailable');f.values[uploadKey]=saved;
+ index.parent='other';err(u.begin(),'journal unavailable');index.parent=folderId;
+ const original=index.raw;index.raw='{}';f.values[uploadKey]=JSON.stringify({...pointerRef,digest:hash(index.raw)});err(u.begin(),'journal unavailable');
+ index.raw=original;f.values[uploadKey]=saved;
+ ok(u.chunk(0));const ref=JSON.parse(f.values[uploadKey]),completeIndex=f.files.get(ref.fileId),entry=JSON.parse(completeIndex.raw);
+ const chunk=f.files.get(entry.chunks[0].ref.fileId);chunk.raw+=' ';entry.chunks[0].ref.digest=hash(chunk.raw);
+ completeIndex.raw=JSON.stringify(entry);f.values[uploadKey]=JSON.stringify({...ref,digest:hash(completeIndex.raw)});
+ err(u.seal(),'invalid bootstrap length');assert.equal(f.values[pointer],undefined);
+ const g=fixture(),initial=ok(g.init()),same=uploadFixture(g);assert.equal(initial.confirmed.digest,same.expectedDigest);
+ assert.equal(ok(same.begin()).sealed,true);
+ err(g.post('journal_bootstrap_begin',{...same.metadata,expectedDigest:id(7)}),'journal already initialized');
 });

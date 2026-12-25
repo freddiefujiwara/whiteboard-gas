@@ -222,3 +222,45 @@ including ambiguous commit/claim/release failures, competing owner rejection,
 private-file checks, 20-entry eviction
 CAS, complete pending reconciliation, and legacy API fencing. No actual
 Apps Script project, credentials or shared staging/live data are used.
+
+### Isolated staging: resumable, chunked journal bootstrap
+
+The existing `journal_init` remains available for small snapshots. To import a
+larger **synthetic** snapshot into a fresh, private, fenced staging journal,
+use these calls in order (all POST, with the dedicated `generation`, `key`
+and already claimed `owner`):
+
+1. `journal_bootstrap_begin` with `expectedDigest` (the canonical genesis
+   envelope digest), `totalChunks`, `totalChars` (JS string length of
+   `JSON.stringify(snapshot)`). The snapshot is the same exact schema as
+   `journal_init`: generation, complete=true, ordered records and tombstones.
+2. `journal_bootstrap_chunk` with `expectedDigest`, zero-based `index` and
+   `data` (a nonempty substring, maximum 60,000 UTF-16 code units, never split
+   a surrogate pair). Keep the whole JSON request under the existing 220,000
+   character limit. At most 256 chunks and 8 MiB characters total; the
+   canonical manifest has its separate existing 8 MiB ceiling.
+3. `journal_bootstrap_seal` with `expectedDigest`. Only after complete
+   verification and atomic canonical pointer readback does the journal
+   become visible. The response is the same as `journal_init`.
+
+Begin/chunk return `ok,generation,expectedDigest,nextIndex,receivedChars,
+duplicate,sealed`. Resume by starting with the same begin metadata, then
+replay all already accepted chunks with identical data to verify the
+durable prefix before sending new chunks. Replaying an identical earlier
+chunk returns duplicate=true with unchanged progress. Missing/out-of-order
+chunks, conflicts, bad digest, different owner and unauthorized calls fail
+closed. If begin returns sealed=true, repeat seal and verify the canonical
+genesis digest; do not resend chunks. Seal is idempotent for that genesis.
+Ordinary init cannot bypass an incomplete reservation. The existing
+canonical journal/pending/read state is untouched before seal, and this
+does not activate production or change the existing stage configuration.
+
+Chunks and the immutable upload index are stored privately in the dedicated
+stage folder. Only a small index pointer is written in Script Properties;
+the new `UNIFIED_JOURNAL_BOOTSTRAP` property is managed by this implementation,
+not a setting to configure by hand. The ScriptLock protects reservation,
+ordering, owner/fence verification and commit. Uncertain writes are checked
+by exact pointer readback. Candidates and previous references are not
+deleted automatically. A different snapshot cannot replace a reserved one;
+operator-led recovery/garbage collection is separate, must examine durable
+references and claims, and is not authorized by an upload failure alone.
