@@ -107,3 +107,118 @@ history tail (null if empty); it never persists a separate latest/live ID.
 New publication/insertion appends, editing preserves order and deleting
 derives latest again. Display selection is separate ephemeral viewer state.
 The existing deployed legacy API above remains unchanged.
+
+## Unified journal adapter (isolated staging opt-in only)
+
+**Disabled by default. Do not enable on production.** This actual Apps Script
+adapter is an isolated staging capability; it does not migrate, copy or
+overwrite existing live/history data. The old API above remains unchanged
+when disabled. See [unified storage contract](prototype/UNIFIED-JOURNAL.md)
+and [pending fallback contract](prototype/PENDING-FALLBACK.md).
+
+The owner must explicitly configure all of these **in a dedicated staging
+Apps Script project only** (no values are provided by this repository):
+
+- `UNIFIED_JOURNAL_ENABLED=true`, `UNIFIED_JOURNAL_ENV=staging`
+- `UNIFIED_JOURNAL_STAGING_SCRIPT_ID`: exact current ScriptApp script ID
+- `UNIFIED_JOURNAL_GENERATION`: 64 lowercase hex, provisioned by the owner
+- `UNIFIED_JOURNAL_KEY`: at least 32 characters, distinct from existing
+  viewer/write/magic/restore/timing keys; server-only, never in browser/URL/log
+- `UNIFIED_JOURNAL_FOLDER_ID`: owner-private dedicated new folder, distinct
+  from the legacy history folder and board file
+
+The active staging fence refuses **all legacy board mutation routes**,
+including key-authenticated legacy publication, write_view, history_put,
+history_update, history_delete, insert_history, history_restore_live,
+publish_fallback and fallback_ack. Legacy read-only routes are a baseline
+for comparison, not unified state; callers must use the new journal reads.
+No existing API or property is altered when the stage fence is off or
+the current script ID does not match. Do not share the stage credentials
+with production. This stage enablement is not a production cutover or a
+replacement for distributor-side fencing, verified migration approval, and
+an external high-water anchor.
+
+All requests POST JSON using existing doPost size limit and config gate.
+Each request includes `generation`; internal actions also require `key`.
+Before opening the durable distributor writer, generate and persist its private
+owner UUID in the local durable directory, then acquire the generation-scoped
+GAS claim. Do not copy the owner identity to an independent directory/process.
+The only viewer actions use the existing authenticated view `token`, not
+the private key. Authentication/fence is rechecked under ScriptLock.
+
+| Action | Payload fields | Response |
+|---|---|---|
+| journal_claim | owner (durable private UUID) | {ok,generation,claimedOwner,duplicate}; same owner exact retry safe, different owner rejected |
+| journal_release | owner, expectedSeq, expectedDigest | {ok,generation,claimedOwner:null,duplicate}; clean settled release only |
+| journal_init | owner, snapshot: {generation,records,tombstones,complete:true} | confirmed journal, FIFO, revision; explicit synthetic initialization only, exact repeat safe, different initialization refused |
+| journal_read | optional owner | {ok,generation,claimed,claimedOwner,authority:"distributor",mode:"staging-isolated",confirmed,revision,pending,pendingCount,blocked,latestId,preview} |
+| journal_project | owner, op, receipt, digest | {ok,duplicate,generation,receipt,digest,confirmed,revision,pendingCount}; digest is original committed op's digest, even on duplicate |
+| journal_pending_read | token | same display fields as journal_read without private FIFO requests |
+| journal_pending_accept | token, op, expectedRevision | {ok,generation,pending,duplicate,confirmed,latestId,revision,pendingCount,blocked,preview}; already confirmed exact retry includes receipt/digest |
+
+The distributor is the only confirmed writer. A separate single Script
+Property `UNIFIED_JOURNAL_CLAIM` records the active generation and owner UUID
+under the same ScriptLock, with exact readback before claim acknowledgment.
+A second distinct owner cannot claim even with the same internal key and
+generation. Read is key-authorized for preflight, but `claimedOwner` is only
+returned if the caller supplies the matching owner; otherwise null, with
+`claimed` indicating an active claim. Viewer reads never expose claim IDs.
+Claim identity is not a replacement for the dedicated key or an external
+trusted high-water anchor. Local exclusive lock plus the verified durable
+manifest are required before same-owner restart; a different directory
+must not reuse a claimed identity. No timeout, TTL, automatic stale takeover
+or implicit recovery of a missing/corrupt claim with existing manifest.
+
+Clean release requires the claimant's exact current confirmed sequence/digest
+and zero GAS pending intents. The distributor must separately stop
+admission, drain its own durable outbox, verify its local durable head
+against GAS, and explicitly release. GAS cannot independently verify local
+outbox emptiness. Release records the exact checkpoint; a subsequent new
+owner may claim only if that confirmed checkpoint is unchanged. Pending
+intents may be accepted while released and transferred via FIFO recovery.
+An uninitialized, crashed or ambiguous writer is not automatically
+released; operator recovery requires proof of prior owner termination and
+verified local journal/outbox/anchor before any explicit fence change.
+Old release retries cannot release a different active owner.
+
+After claim, the distributor first durably accepts an
+operation, then sends the original operation, receipt and resulting digest
+to GAS in order. GAS verifies the exact transition against its confirmed
+projection. A duplicate returns the original saved digest and receipt, not
+the latest digest. Pending acceptance commits only a private FIFO intent;
+it never modifies the confirmed journal. The preview contains chronological
+records and derived latestId, plus provisional expectedSeq/expectedDigest
+for a subsequent queued operation. This preview is not an authoritative
+envelope. Recovery reads FIFO, applies exact original opId/CAS at the
+distributor in order, and projects accepted operations. A confirmed
+projection settles the exact pending head if it has the matching receipt;
+a duplicate projection may settle an already accepted head. Conflicts keep
+the entire queue/drafts; no automatic rebase, skip or resurrection.
+
+A full immutable manifest contains the complete confirmed history, permanent
+tombstones, journal receipts, original committed operation digests and
+pending ledger. There is no stored latest ID or shared display selection:
+latest is always the retained chronological tail or null. Under ScriptLock
+create a private immutable file, verify its parent, privacy, name and exact
+readback, then replace **one** small Script Property reference
+`UNIFIED_JOURNAL_POINTER` and compare exact readback. An ambiguous write
+response does not count as success until this check. Prior files and
+unconfirmed candidate files are never automatically trashed. Read validates
+the private folder/file, pointer generation/revision, manifest digest,
+canonical board hashes, projection receipt sequence and ledger. The manifest
+is bounded at 8 MiB of serialized characters and the pending FIFO at 100;
+capacity/size/lock/quota/integrity failures stop safely and do not silently
+delete data. The existing 220,000-character POST bound means large real
+migration initializers require separate reviewed import protocol. Production
+quota, orphan cleanup, receipt compaction, external anchor, and true
+Apps Script failure/restart semantics remain real staging acceptance
+criteria; a VM test is not proof of GAS transactional durability.
+
+`UnifiedJournal.js` is generated from the reviewed prototype models with
+only GAS-compatible hashing/JSON clone/runtime compatibility substitutions.
+Run `npm run build:gas` and `npm test` / `npm run coverage`. Tests invoke
+actual doPost against synthetic ScriptLock, Drive and Script Properties,
+including ambiguous commit/claim/release failures, competing owner rejection,
+private-file checks, 20-entry eviction
+CAS, complete pending reconciliation, and legacy API fencing. No actual
+Apps Script project, credentials or shared staging/live data are used.
