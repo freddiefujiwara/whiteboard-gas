@@ -303,7 +303,7 @@ function doPost(e) {
    saveBoard_(p,rev,board);
    return json_({ok:true,rev});
   }
-  if(['history_list','history_get','history_put','history_delete','history_update','history_prepare_edit','insert_history'].includes(body?.action))return history_(p,body);
+  if(['history_list','history_get','history_put','history_delete','history_update','history_prepare_edit','history_restore_info','history_restore_live','insert_history'].includes(body?.action))return history_(p,body);
   if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
   if(body?.action==='render_timing')return renderTiming_(p,id,body,raw.length);
   const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
@@ -413,11 +413,23 @@ function history_(p,body){
  const writeKey=p.getProperty('BOARD_WRITE_KEY'),magic=p.getProperty('MAGIC_TOKEN');
  const byKey=body.action==='insert_history'&&typeof body.key==='string'&&((writeKey&&writeKey.length>=32&&body.key===writeKey)||(magic&&magic.length>=32&&body.key===magic));
  if(!byKey&&(!token||token.length<32||body.token!==token))return json_({ok:false,error:'forbidden'});
+ // Recovery is a privileged bridge operation. A public/viewer/magic-link
+ // credential alone cannot authorize removing an arbitrary tombstone.
+ if((body.action==='history_restore_info'||body.action==='history_restore_live')&&
+    (!writeKey||writeKey.length<32||writeKey===token||writeKey===magic||typeof body.key!=='string'||body.key!==writeKey))return json_({ok:false,error:'forbidden'});
  if(body.action==='history_list'){
   const entries=historyIndex_(p).map(historyMeta_);
   if(body.knownIds===undefined)return json_({ok:true,entries});
   if(!Array.isArray(body.knownIds)||body.knownIds.length>HISTORY_LIMIT_||!body.knownIds.every(validHistoryId_))return json_({ok:false,error:'invalid ids'});
   return json_({ok:true,entries,deletedIds:body.knownIds.filter(id=>historyDeleted_(p,id))});
+ }
+ // Explicit recovery preview: never registers a board and never changes a
+ // deletion marker. A concurrent change is checked again at restore time.
+ if(body.action==='history_restore_info'){
+  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
+  if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
+  const tombstone=p.getProperty(HISTORY_DELETED_PREFIX_+body.id);
+  return tombstone?json_({ok:true,tombstone}):json_({ok:false,error:'history restore changed'});
  }
  if(body.action==='history_delete'){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
@@ -427,7 +439,7 @@ function history_(p,body){
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    // Also allow a local-only figure that has not yet been archived.
    // Leave a permanent per-ID tombstone so offline devices cannot resurrect the figure.
-   p.setProperties({[HISTORY_DELETED_PREFIX_+body.id]:'1',[HISTORY_INDEX_KEY_]:JSON.stringify(index.filter(e=>e.id!==body.id))});
+   p.setProperties({[HISTORY_DELETED_PREFIX_+body.id]:Utilities.getUuid(),[HISTORY_INDEX_KEY_]:JSON.stringify(index.filter(e=>e.id!==body.id))});
    if(entry){try{DriveApp.getFileById(entry.fileId).setTrashed(true);}catch(_){}}
    return json_({ok:true,deleted:true});
   }finally{lock.releaseLock();}
@@ -463,27 +475,35 @@ function history_(p,body){
    return json_({ok:true,entry:historyMeta_(entry)});
   }finally{lock.releaseLock();}
  }
- const inserting=body.action==='insert_history',preparing=body.action==='history_prepare_edit';
+ const inserting=body.action==='insert_history',preparing=body.action==='history_prepare_edit',restoring=body.action==='history_restore_live';
  if(!inserting&&(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0))return json_({ok:false,error:'invalid revision'});
  const board=validate_(body.board),id=historyId_(board);
- if(preparing&&(body.id!==id||body.expectedContentId!==id))return json_({ok:false,error:'invalid id'});
+ if((preparing||restoring)&&(body.id!==id||body.expectedContentId!==id))return json_({ok:false,error:'invalid id'});
  const entry={id,rev:inserting?'0':body.rev,...(inserting||body.inserted===true?{inserted:true}:{})};
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
   // Edit admission is opt-in and never evicts other figures, even if the
   // archive fills between the distributor's read and this locked operation.
-  if(preparing){
+  if(preparing||restoring){
    if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
-   if(historyDeleted_(p,id))return json_({ok:false,error:'history deleted'});
+   const markerKey=HISTORY_DELETED_PREFIX_+id,marker=p.getProperty(markerKey);
+   if(restoring){
+    // Generation comparison is exact, including legacy marker '1'. Never
+    // clear a newer deletion, or silently turn a retry into a fresh insert.
+    if(!marker||body.expectedTombstone!==marker)return json_({ok:false,error:'history restore changed'});
+   }else if(marker)return json_({ok:false,error:'history deleted'});
    const index=historyIndex_(p),found=index.find(e=>e.id===id);
    if(found){
+    if(restoring)return json_({ok:false,error:'history restore changed'});
     const snapshot=historySnapshot_(found);
     return snapshot.ok?json_({ok:true,retained:true,entry:historyMeta_(found)}):json_(snapshot);
    }
    if(index.length>=HISTORY_LIMIT_)return json_({ok:false,error:'history capacity'});
    const file=historyFolder_(p).createFile(id+'.json',JSON.stringify(board),'application/json');
    try{
-    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_([...index,{id,rev:body.rev,fileId:file.getId()}]))});
+    // Commit the restored pointer and clear its exact marker in one
+    // property update under the same lock; failure retires only the new file.
+    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_([...index,{id,rev:body.rev,fileId:file.getId()}])),...(restoring?{[markerKey]:''}:{})});
    }catch(e){try{file.setTrashed(true);}catch(_){}throw e;}
    return json_({ok:true,retained:true,entry:{id,rev:body.rev}});
   }
