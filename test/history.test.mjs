@@ -171,7 +171,7 @@ test('insert auth branches and flag upgrade on existing entry',()=>{
 
 
 test('update preserves legacy URL, order and insert flag; verifies new content and stale writers',()=>{
- const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40),HISTORY_UPDATE_ENABLED:'true'}});
+ const s=fixture({values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}});
  const b=s.post('insert_history',{board:board('old')}).entry;
  const a=s.post('history_put',{rev:'10',board:board('earlier')}).entry;
  const params={id:b.id,expectedContentId:b.id,board:board('new')};
@@ -201,7 +201,7 @@ test('update preserves legacy URL, order and insert flag; verifies new content a
 });
 
 test('update rejects a nonprivate or corrupt snapshot and a failed index change preserves the last version',()=>{
- const o={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
+ const o={},s=fixture(o),a=s.post('history_put',{rev:'10',board:board('old')}).entry;
  const params={id:a.id,expectedContentId:a.id,board:board('update')};
  const f=s.files.get('file-1'),original=f.raw;
  f.raw=JSON.stringify(board('broken'));assert.equal(s.post('history_update',params).error,'invalid snapshot');
@@ -216,10 +216,10 @@ test('update rejects a nonprivate or corrupt snapshot and a failed index change 
 });
 
 
-test('ordinary history read does not hold or wait for the writer lock, including when the gate is off',()=>{
+test('ordinary history read does not hold or wait for the writer lock',()=>{
  const opts={},s=fixture(opts),{id}=s.post('history_put',{rev:'10',board:board('before')}).entry;
  const releases=s.releases();opts.busy=true;
- const r=s.post('history_get',{id,edit:true});assert.equal(r.ok,true);assert.equal(r.editable,undefined);
+ const r=s.post('history_get',{id,edit:true});assert.equal(r.ok,true);assert.equal(r.editable,true);
  assert.equal(r.entry.board.objects[0].text,'before');assert.equal(s.releases(),releases);
  assert.equal(s.post('history_delete',{id}).error,'busy');
  assert.equal(s.post('history_update',{id,expectedContentId:id,board:board('try')}).error,'busy');
@@ -228,7 +228,7 @@ test('ordinary history read does not hold or wait for the writer lock, including
 
 test('a swap during Drive read returns only the newly verified pointer, even if the old Drive read throws',()=>{
  for(const loseOldFile of [false,true]){
-  const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}}),before=s.post('history_put',{rev:'10',board:board('before')}).entry;
+  const s=fixture(),before=s.post('history_put',{rev:'10',board:board('before')}).entry;
   const old=s.files.get('file-1'),getBlob=old.getBlob;
   let after;
   old.getBlob=()=>{
@@ -250,7 +250,7 @@ test('deleted history is not returned from an in-flight Drive read; unstable poi
  const old=removed.files.get('file-1'),read=old.getBlob;
  old.getBlob=()=>{assert.equal(removed.post('history_delete',{id}).deleted,true);return read();};
  assert.deepEqual(removed.post('history_get',{id}),{ok:false,error:'not found'});
- const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}}),first=s.post('history_put',{rev:'10',board:board('before')}).entry;
+ const s=fixture(),first=s.post('history_put',{rev:'10',board:board('before')}).entry;
  function swapOnRead(fileId,expected,newTitle,onUpdated){
   const file=s.files.get(fileId),getBlob=file.getBlob;
   file.getBlob=()=>{
@@ -268,23 +268,6 @@ test('deleted history is not returned from an in-flight Drive read; unstable poi
  assert.deepEqual(s.post('history_get',{id:first.id}),{ok:false,error:'invalid request'});
 });
 
-test('history edit is off by default and disabling it never hides saved edits',()=>{
- const s=fixture(),a=s.post('history_put',{rev:'1',board:board('original')}).entry;
- const params={id:a.id,expectedContentId:a.id,board:board('edited')};
- assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
- assert.equal(s.post('history_update',params).error,'history update disabled');
- assert.equal(s.allocated(),1);
- s.values.HISTORY_UPDATE_ENABLED='true';
- assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,true);
- const after=s.post('history_update',params).entry;
- delete s.values.HISTORY_UPDATE_ENABLED;
- assert.equal(s.post('history_get',{id:a.id,edit:true}).editable,undefined);
- assert.equal(s.post('history_get',{id:a.id}).entry.contentId,after.contentId);
- assert.equal(s.post('history_get',{id:a.id}).entry.board.objects[0].text,'edited');
- assert.equal(s.post('history_update',{...params,expectedContentId:after.contentId,board:board('must not save')}).error,'history update disabled');
- assert.equal(s.allocated(),2);
-});
-
 const prepareParams=(t,rev='21')=>{
  const input=board(t),canonical=board(t);
  // Match validate_ ordering and defaults, as the distributor does.
@@ -295,9 +278,7 @@ const prepareParams=(t,rev='21')=>{
 test('edit preparation verifies digest and permission, creates only an unchanged original, and respects CAS',()=>{
  const opts={values:{BOARD_WRITE_KEY:'w'.repeat(40),MAGIC_TOKEN:'m'.repeat(40)}},s=fixture(opts),p=prepareParams('live');
  for(const key of ['w'.repeat(40),'m'.repeat(40)])assert.equal(s.post('history_prepare_edit',{...p,key},'wrong').error,'forbidden');
- assert.equal(s.post('history_prepare_edit',p).error,'history update disabled');
  assert.equal(s.allocated(),0);assert.equal(s.folders(),0);
- s.values.HISTORY_UPDATE_ENABLED='true';
  assert.equal(s.post('history_prepare_edit',{...p,id:'0'.repeat(64)}).error,'invalid id');
  assert.equal(s.post('history_prepare_edit',{...p,expectedContentId:'0'.repeat(64)}).error,'invalid id');
  assert.equal(s.post('history_prepare_edit',{...p,rev:'0'}).error,'invalid revision');
@@ -324,7 +305,7 @@ test('edit preparation verifies digest and permission, creates only an unchanged
 });
 
 test('a full archive cannot be changed by preparation; normal archive rotation remains unchanged',()=>{
- const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true'}});
+ const s=fixture();
  for(let i=1;i<=20;i++)assert.equal(s.post('history_put',{rev:String(i),board:board('kept'+i)}).retained,true);
  const before=s.post('history_list').entries,index=s.values.whiteboard_history_index,allocations=s.allocated(),releases=s.releases();
  assert.equal(s.post('history_prepare_edit',prepareParams('newest')).error,'history capacity');
@@ -341,7 +322,7 @@ test('a full archive cannot be changed by preparation; normal archive rotation r
 });
 
 test('edit preparation uses the locked index; a concurrent write fills the last slot first',()=>{
- const opts={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(opts);
+ const opts={},s=fixture(opts);
  for(let i=1;i<=19;i++)s.post('history_put',{rev:String(i),board:board('kept'+i)});
  opts.beforeLock=()=>{
   delete opts.beforeLock;
@@ -354,7 +335,7 @@ test('edit preparation uses the locked index; a concurrent write fills the last 
 });
 
 test('edit preparation fails closed for unreadable existing files and failed index commits',()=>{
- const opts={values:{HISTORY_UPDATE_ENABLED:'true'}},s=fixture(opts),p=prepareParams('existing');
+ const opts={},s=fixture(opts),p=prepareParams('existing');
  s.post('history_prepare_edit',p);
  const original=s.files.get('file-1'),raw=original.raw;
  original.raw=JSON.stringify(board('tampered'));
@@ -372,7 +353,7 @@ test('edit preparation fails closed for unreadable existing files and failed ind
 
 const restoreKey='w'.repeat(40);
 test('explicit restore reads a legacy marker without mutations and restores only the original',()=>{
- const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:'m'.repeat(40)}},s=fixture(opts),p={...prepareParams('legacy live'),key:restoreKey};
+ const opts={values:{BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:'m'.repeat(40)}},s=fixture(opts),p={...prepareParams('legacy live'),key:restoreKey};
  const key='whiteboard_history_deleted_'+p.id;
  s.values[key]='1';
  const before={...s.values};
@@ -395,10 +376,6 @@ test('explicit restore reads a legacy marker without mutations and restores only
  opts.busy=true;
  assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'busy');
  opts.busy=false;
- delete s.values.HISTORY_UPDATE_ENABLED;
- assert.equal(s.post('history_restore_info',{id:p.id,key:restoreKey}).error,'history update disabled');
- assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'history update disabled');
- s.values.HISTORY_UPDATE_ENABLED='true';
  const restored=s.post('history_restore_live',{...p,expectedTombstone:'1',inserted:true});
  assert.deepEqual(restored,{ok:true,retained:true,entry:{id:p.id,rev:p.rev}});
  assert.equal(s.values[key],'');assert.equal(s.allocated(),1);
@@ -416,7 +393,7 @@ test('explicit restore reads a legacy marker without mutations and restores only
 });
 
 test('each actual deletion receives a unique generation; stale restore cannot clear newer deletion',()=>{
- const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('live'),key:restoreKey};
+ const opts={values:{BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('live'),key:restoreKey};
  const marker=()=>s.post('history_restore_info',{id:p.id,key:restoreKey}).tombstone;
  assert.equal(s.post('history_delete',{id:p.id}).deleted,true);
  const first=marker();assert.match(first,/^[0-9a-f-]{36}$/);
@@ -436,7 +413,7 @@ test('each actual deletion receives a unique generation; stale restore cannot cl
 });
 
 test('restore admission refuses full archive and inconsistent or failed state without changing marker',()=>{
- const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('deleted live'),key:restoreKey};
+ const opts={values:{BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('deleted live'),key:restoreKey};
  const key='whiteboard_history_deleted_'+p.id;
  s.post('history_delete',{id:p.id});const expectedTombstone=s.values[key];
  for(let i=1;i<=19;i++)s.post('history_put',{rev:String(i),board:board('kept'+i)});
@@ -470,7 +447,7 @@ test('restore admission refuses full archive and inconsistent or failed state wi
 
 test('recovery requires a distinct private write key in addition to the valid view token',()=>{
  const magic='m'.repeat(40),p=prepareParams('protected');
- const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:magic}});
+ const s=fixture({values:{BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:magic}});
  const markerKey='whiteboard_history_deleted_'+p.id;
  s.values[markerKey]='1';
  for(const action of ['history_restore_info','history_restore_live']){
@@ -497,7 +474,7 @@ test('recovery requires a distinct private write key in addition to the valid vi
 
 test('dedicated server recovery key is exclusive, backward compatible, and does not authorize ordinary posting',()=>{
  const magic='m'.repeat(40),postKey='p'.repeat(40),dedicated='d'.repeat(40),p=prepareParams('dedicated restore');
- const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:dedicated,MAGIC_TOKEN:magic}});
+ const s=fixture({values:{BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:dedicated,MAGIC_TOKEN:magic}});
  const markerKey='whiteboard_history_deleted_'+p.id;s.values[markerKey]='1';
  for(const action of ['history_restore_info','history_restore_live']){
   const payload={...p,expectedTombstone:'1'};
@@ -523,8 +500,37 @@ test('dedicated server recovery key is exclusive, backward compatible, and does 
  assert.equal(s.post('history_restore_live',{...p,key:dedicated,expectedTombstone:'1'}).ok,true);
  assert.equal(s.values[markerKey],'');
  // Null models an absent Apps Script property; legacy configured key remains supported.
- const legacy=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:null,MAGIC_TOKEN:magic}});
+ const legacy=fixture({values:{BOARD_WRITE_KEY:postKey,HISTORY_RESTORE_KEY:null,MAGIC_TOKEN:magic}});
  legacy.values[markerKey]='1';
  assert.deepEqual(legacy.post('history_restore_info',{id:p.id,key:postKey}),{ok:true,tombstone:'1'});
  assert.equal(legacy.post('history_restore_live',{...p,key:postKey,expectedTombstone:'1'}).ok,true);
+});
+
+// Rollout is complete. Stale script properties cannot disable the feature;
+// authorization, compare-and-swap, and explicit recovery still apply.
+test('history editing and authorized recovery work with the old flag absent or false',()=>{
+ for(const legacy of [undefined,'false']){
+  const s=fixture({values:{BOARD_WRITE_KEY:restoreKey,...(legacy===undefined?{}:{HISTORY_UPDATE_ENABLED:legacy})}}),p=prepareParams('original');
+  assert.equal(s.post('history_prepare_edit',p,'wrong').error,'forbidden');
+  assert.equal(s.post('history_prepare_edit',p).ok,true);
+  assert.equal(s.post('history_get',{id:p.id,edit:true},'wrong').error,'forbidden');
+  assert.equal(s.post('history_get',{id:p.id,edit:true}).editable,true);
+  assert.equal(s.post('history_get',{id:p.id}).editable,undefined);
+  const edit={id:p.id,expectedContentId:p.id,board:board('edited')};
+  assert.equal(s.post('history_update',edit,'wrong').error,'forbidden');
+  assert.equal(s.post('history_update',edit).ok,true);
+  assert.equal(s.post('history_update',{...edit,board:board('stale')}).error,'history conflict');
+  assert.equal(s.post('history_get',{id:p.id}).entry.board.objects[0].text,'edited');
+  assert.equal(s.post('history_delete',{id:p.id}).ok,true);
+  assert.equal(s.post('history_get',{id:p.id,edit:true}).error,'not found');
+  assert.equal(s.post('history_prepare_edit',p).error,'history deleted');
+  assert.equal(s.post('history_restore_info',{id:p.id}).error,'forbidden');
+  const {tombstone}=s.post('history_restore_info',{id:p.id,key:restoreKey});
+  assert.equal(typeof tombstone,'string');
+  assert.equal(s.post('history_restore_live',{...p,expectedTombstone:tombstone}).error,'forbidden');
+  assert.equal(s.post('history_restore_live',{...p,key:restoreKey,expectedTombstone:'stale'}).error,'history restore changed');
+  assert.equal(s.post('history_restore_live',{...p,key:restoreKey,expectedTombstone:tombstone}).ok,true);
+  assert.equal(s.post('history_get',{id:p.id,edit:true}).editable,true);
+  assert.equal(s.post('history_get',{id:p.id}).entry.board.objects[0].text,'original');
+ }
 });

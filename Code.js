@@ -356,7 +356,6 @@ const HISTORY_LIMIT_=20;
 const HISTORY_INDEX_KEY_='whiteboard_history_index';
 const HISTORY_FOLDER_KEY_='whiteboard_history_folder';
 const HISTORY_DELETED_PREFIX_='whiteboard_history_deleted_';
-const historyUpdateEnabled_=p=>p.getProperty('HISTORY_UPDATE_ENABLED')==='true';
 const validHistoryId_=id=>typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
 const historyDeleted_=(p,id)=>Boolean(p.getProperty(HISTORY_DELETED_PREFIX_+id));
 function historyId_(board){
@@ -388,7 +387,7 @@ function historyRead_(p,body){
   const current=historyCurrentEntry_(p,body.id);
   if(!current)return json_({ok:false,error:'not found'});
   if(JSON.stringify(current)!==JSON.stringify(entry))continue;
-  return json_(snapshot.ok&&body.edit===true&&historyUpdateEnabled_(p)?{...snapshot,editable:true}:snapshot);
+  return json_(snapshot.ok&&body.edit===true?{...snapshot,editable:true}:snapshot);
  }
  return json_({ok:false,error:'busy'});
 }
@@ -432,7 +431,6 @@ function history_(p,body){
  // deletion marker. A concurrent change is checked again at restore time.
  if(body.action==='history_restore_info'){
   if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
   const tombstone=p.getProperty(HISTORY_DELETED_PREFIX_+body.id);
   return tombstone?json_({ok:true,tombstone}):json_({ok:false,error:'history restore changed'});
  }
@@ -459,7 +457,6 @@ function history_(p,body){
   const board=validate_(body.board);
   const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
   try{
-   if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
    if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
    const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
    if(!entry)return json_({ok:false,error:'not found'});
@@ -490,7 +487,6 @@ function history_(p,body){
   // Edit admission is opt-in and never evicts other figures, even if the
   // archive fills between the distributor's read and this locked operation.
   if(preparing||restoring){
-   if(!historyUpdateEnabled_(p))return json_({ok:false,error:'history update disabled'});
    const markerKey=HISTORY_DELETED_PREFIX_+id,marker=p.getProperty(markerKey);
    if(restoring){
     // Generation comparison is exact, including legacy marker '1'. Never
