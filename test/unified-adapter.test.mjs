@@ -295,3 +295,34 @@ test('ambiguous claim/release writes are confirmed only by exact readback; no im
  err(f.claim(otherOwner),'writer release checkpoint mismatch');
  f.values[claimKey]=released;ok(f.claim(otherOwner));
 });
+
+
+test('all legacy board mutations recheck the stage fence after ScriptLock acquisition',()=>{
+ const sample=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}}),b=sample.context.validate_(board('race')),stable=hash(b);
+ const rawKey=sample.values.BOARD_WRITE_KEY,magicKey=sample.values.MAGIC_TOKEN;
+ const cases=[
+  ['write_view',{board:b},{token}],
+  [undefined,{board:b},{key:rawKey}],['legacy_raw',{board:b},{key:magicKey}],
+  ['history_put',{board:b,rev:'123'},{token}],
+  ['history_update',{board:b,id:stable,expectedContentId:stable},{token}],
+  ['history_delete',{id:stable},{token}],
+  ['insert_history',{board:b},{token}],['insert_history',{board:b},{key:rawKey}],
+  ['history_prepare_edit',{id:stable,expectedContentId:stable,rev:'123',board:b},{token}],
+  ['history_restore_live',{id:stable,expectedContentId:stable,expectedTombstone:'1',rev:'123',board:b},{token,key:rawKey}],
+  ['publish_fallback',{postId:opId(9),submittedAt:Date.now(),board:b},{token}],
+  ['fallback_ack',{postId:opId(9)},{token}]
+ ];
+ for(const [action,fields,auth] of cases){
+  const f=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}}),before={...f.values};
+  f.fault.beforeLock=()=>{f.values.UNIFIED_JOURNAL_ENABLED='true';};
+  err(f.post(action,fields,auth),'legacy writer fenced');
+  assert.deepEqual(f.values,{...before,UNIFIED_JOURNAL_ENABLED:'true'},String(action));
+  assert.equal(f.calls.allocated,0);assert.equal(f.calls.folderReads,0);assert.equal(f.calls.released,1);
+ }
+ // The same race must not fence the existing read-only fallback route.
+ const f=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});
+ f.fault.beforeLock=()=>{f.values.UNIFIED_JOURNAL_ENABLED='true';};
+ assert.deepEqual(f.post('fallback_get',{}, {token}),{ok:true,pending:null});
+ assert.deepEqual(f.post('history_list',{}, {token}),{ok:true,entries:[]});
+ assert.equal(f.calls.released,1);assert.equal(f.calls.allocated,0);
+});
