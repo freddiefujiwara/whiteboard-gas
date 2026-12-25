@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 const source=readFileSync('Code.js','utf8');
 const token='history-view-token'.repeat(3);
@@ -17,7 +17,7 @@ function fixture(opts={}){
   const id='file-'+(++allocated),file=privateResource({getId:()=>id,raw,name,trashed:false,getBlob:()=>({getDataAsString:()=>file.raw}),isTrashed:()=>file.trashed,setTrashed:v=>{if(opts.trashFailure)throw Error('trash');file.trashed=v;}});
   files.set(id,file);return file;
  }});
- const context=vm.createContext({...(opts.Date?{Date:opts.Date}:{}),ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>{let owned=false;return {tryLock:()=>{opts.beforeLock?.();if(opts.busy||held)return false;held=owned=true;return true;},hasLock:()=>owned,releaseLock:()=>{assert.equal(owned,true);held=owned=false;releases++;}};}}});
+ const context=vm.createContext({...(opts.Date?{Date:opts.Date}:{}),ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},DriveApp:{Access:{PRIVATE:'PRIVATE'},createFolder:name=>{assert.equal(name,'whiteboard-private-history');folders++;return folder;},getFolderById:id=>{assert.equal(id,'folder');return folder;},getFileById:id=>files.get(id)},Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},LockService:{getScriptLock:()=>{let owned=false;return {tryLock:()=>{opts.beforeLock?.();if(opts.busy||held)return false;held=owned=true;return true;},hasLock:()=>owned,releaseLock:()=>{assert.equal(owned,true);held=owned=false;releases++;}};}}});
  new vm.Script(source,{filename:process.cwd()+'/Code.js'}).runInContext(context);
  const post=(action,payload={},t=token)=>context.doPost({postData:{contents:JSON.stringify({action,token:t,...payload})}});
  return {post,files,folder,values,allocated:()=>allocated,folders:()=>folders,releases:()=>releases};
@@ -368,4 +368,129 @@ test('edit preparation fails closed for unreadable existing files and failed ind
  opts.trashFailure=true;
  assert.equal(s.post('history_prepare_edit',prepareParams('failed again')).error,'invalid request');
  assert.equal(s.values.whiteboard_history_index,index);assert.equal(original.trashed,false);
+});
+
+const restoreKey='w'.repeat(40);
+test('explicit restore reads a legacy marker without mutations and restores only the original',()=>{
+ const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:'m'.repeat(40)}},s=fixture(opts),p={...prepareParams('legacy live'),key:restoreKey};
+ const key='whiteboard_history_deleted_'+p.id;
+ s.values[key]='1';
+ const before={...s.values};
+ for(const action of ['history_restore_info','history_restore_live']){
+  for(const writeKey of ['w'.repeat(40),'m'.repeat(40)])assert.equal(s.post(action,{...p,key:writeKey},'wrong').error,'forbidden');
+ }
+ assert.equal(s.post('history_restore_info',{id:'invalid',key:restoreKey}).error,'invalid id');
+ assert.deepEqual(s.post('history_restore_info',{id:p.id,key:restoreKey}),{ok:true,tombstone:'1'});
+ assert.deepEqual(s.values,before);assert.equal(s.allocated(),0);assert.equal(s.releases(),0);
+ assert.equal(s.post('history_prepare_edit',p).error,'history deleted');
+ assert.equal(s.post('history_put',p).deleted,true);
+ assert.equal(s.post('history_get',{id:p.id}).error,'not found');
+ assert.equal(s.post('history_restore_live',{...p}).error,'history restore changed');
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'wrong'}).error,'history restore changed');
+ assert.equal(s.post('history_restore_live',{...p,id:'0'.repeat(64),expectedTombstone:'1'}).error,'invalid id');
+ assert.equal(s.post('history_restore_live',{...p,expectedContentId:'0'.repeat(64),expectedTombstone:'1'}).error,'invalid id');
+ assert.equal(s.post('history_restore_live',{...p,rev:'0',expectedTombstone:'1'}).error,'invalid revision');
+ assert.equal(s.post('history_restore_live',{...p,board:board('draft'),expectedTombstone:'1'}).error,'invalid id');
+ assert.equal(s.allocated(),0);assert.deepEqual(s.values,before);
+ opts.busy=true;
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'busy');
+ opts.busy=false;
+ delete s.values.HISTORY_UPDATE_ENABLED;
+ assert.equal(s.post('history_restore_info',{id:p.id,key:restoreKey}).error,'history update disabled');
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'history update disabled');
+ s.values.HISTORY_UPDATE_ENABLED='true';
+ const restored=s.post('history_restore_live',{...p,expectedTombstone:'1',inserted:true});
+ assert.deepEqual(restored,{ok:true,retained:true,entry:{id:p.id,rev:p.rev}});
+ assert.equal(s.values[key],'');assert.equal(s.allocated(),1);
+ assert.equal(s.post('history_get',{id:p.id,edit:true}).editable,true);
+ assert.equal(s.post('history_get',{id:p.id}).entry.board.objects[0].text,'legacy live');
+ assert.deepEqual(s.post('history_list',{knownIds:[p.id]}),{ok:true,entries:[restored.entry],deletedIds:[]});
+ const after={...s.values};
+ assert.equal(s.post('history_restore_info',{id:p.id,key:restoreKey}).error,'history restore changed');
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'history restore changed');
+ assert.equal(s.allocated(),1);assert.deepEqual(s.values,after);
+ assert.equal(s.post('history_update',{id:p.id,expectedContentId:p.id,board:board('new content')}).ok,true);
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1'}).error,'history restore changed');
+ assert.equal(s.post('history_get',{id:p.id}).entry.board.objects[0].text,'new content');
+ assert.equal(s.values.board_meta,undefined);
+});
+
+test('each actual deletion receives a unique generation; stale restore cannot clear newer deletion',()=>{
+ const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('live'),key:restoreKey};
+ const marker=()=>s.post('history_restore_info',{id:p.id,key:restoreKey}).tombstone;
+ assert.equal(s.post('history_delete',{id:p.id}).deleted,true);
+ const first=marker();assert.match(first,/^[0-9a-f-]{36}$/);
+ assert.equal(s.post('history_delete',{id:p.id}).deleted,true);assert.equal(marker(),first);
+ opts.beforeLock=()=>{
+  delete opts.beforeLock;
+  assert.equal(s.post('history_restore_live',{...p,expectedTombstone:first}).ok,true);
+  assert.equal(s.post('history_delete',{id:p.id}).deleted,true);
+ };
+ // Another explicitly-authorized recovery and a newer deletion win the lock.
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:first}).error,'history restore changed');
+ const second=marker();assert.notEqual(first,second);
+ assert.equal(s.allocated(),1);assert.equal(s.files.get('file-1').trashed,true);
+ assert.equal(s.post('history_get',{id:p.id}).error,'not found');
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:second}).ok,true);
+ assert.equal(s.post('history_get',{id:p.id}).entry.board.objects[0].text,'live');
+});
+
+test('restore admission refuses full archive and inconsistent or failed state without changing marker',()=>{
+ const opts={values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey}},s=fixture(opts),p={...prepareParams('deleted live'),key:restoreKey};
+ const key='whiteboard_history_deleted_'+p.id;
+ s.post('history_delete',{id:p.id});const expectedTombstone=s.values[key];
+ for(let i=1;i<=19;i++)s.post('history_put',{rev:String(i),board:board('kept'+i)});
+ opts.beforeLock=()=>{
+  delete opts.beforeLock;
+  assert.equal(s.post('history_put',{rev:'20',board:board('concurrent')}).retained,true);
+ };
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone}).error,'history capacity');
+ assert.equal(s.allocated(),20);assert.equal(s.values[key],expectedTombstone);
+ assert.ok([...s.files.values()].every(file=>!file.trashed));
+ const fullIndex=s.values.whiteboard_history_index;
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone}).error,'history capacity');
+ assert.equal(s.values.whiteboard_history_index,fullIndex);
+ // Free a slot through the normal explicit deletion flow.
+ const one=s.post('history_list').entries.at(-1);
+ s.post('history_delete',{id:one.id});
+ const index=s.values.whiteboard_history_index;
+ opts.failIndex=true;
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone}).error,'invalid request');
+ assert.equal(s.values.whiteboard_history_index,index);assert.equal(s.values[key],expectedTombstone);
+ assert.equal(s.files.get('file-21').trashed,true);
+ opts.failIndex=false;
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone}).ok,true);
+ // Inconsistent marker + present entry fails closed rather than replacing data.
+ s.values[key]=expectedTombstone;
+ const stableIndex=s.values.whiteboard_history_index;
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone}).error,'history restore changed');
+ assert.equal(s.values.whiteboard_history_index,stableIndex);assert.equal(s.allocated(),22);
+ assert.equal(s.values[key],expectedTombstone);
+});
+
+test('recovery requires a distinct private write key in addition to the valid view token',()=>{
+ const magic='m'.repeat(40),p=prepareParams('protected');
+ const s=fixture({values:{HISTORY_UPDATE_ENABLED:'true',BOARD_WRITE_KEY:restoreKey,MAGIC_TOKEN:magic}});
+ const markerKey='whiteboard_history_deleted_'+p.id;
+ s.values[markerKey]='1';
+ for(const action of ['history_restore_info','history_restore_live']){
+  const payload={...p,expectedTombstone:'1'};
+  const index=s.values.whiteboard_history_index;
+  for(const key of [undefined,null,42,'wrong',magic,token]){
+   assert.equal(s.post(action,{...payload,key}).error,'forbidden');
+  }
+  assert.equal(s.post(action,{...payload,key:restoreKey},'wrong').error,'forbidden');
+  for(const configured of [undefined,'','short',token,magic]){
+   s.values.BOARD_WRITE_KEY=configured;
+   assert.equal(s.post(action,{...payload,key:configured}).error,'forbidden');
+  }
+  s.values.BOARD_WRITE_KEY=restoreKey;
+  assert.equal(s.values[markerKey],'1');
+  assert.equal(s.values.whiteboard_history_index,index);assert.equal(s.allocated(),0);
+ }
+ assert.deepEqual(s.post('history_restore_info',{id:p.id,key:restoreKey}),{ok:true,tombstone:'1'});
+ assert.equal(s.post('history_restore_live',{...p,expectedTombstone:'1',key:restoreKey}).ok,true);
+ // Ordinary archive/update APIs continue to accept the view token alone.
+ const normal=s.post('history_put',{rev:'1',board:board('other')});assert.equal(normal.ok,true);
+ assert.equal(s.post('history_update',{id:normal.entry.id,expectedContentId:normal.entry.id,board:board('other edited')}).ok,true);
 });
