@@ -35,17 +35,16 @@ test('only dedicated synthetic data is returned; unchanged version skips Drive f
  assert.equal(s.get(first.rev).unchanged,true);assert.equal(s.reads(),1);
  s.off();assert.equal(s.get().ok,false);
 });
-test('writes require a configured key and matching revision',()=>{
- const s=create(),first=s.get(),key='test-key'.repeat(5);
- assert.equal(s.post({board:fixture,rev:first.rev}).error,'forbidden');
- assert.equal(s.post({key,board:fixture,rev:'old'}).error,'conflict');
- assert.equal(s.post({key,rev:first.rev,board:{...fixture,demo:false}}).ok,false);
- const saved=s.post({key,rev:first.rev,board:fixture});assert.equal(saved.ok,true);assert.notEqual(saved.rev,first.rev);
+test('legacy writes are rejected with or without an old credential and revision',()=>{
+ const s=create(),first=s.get(),key=s.store.BOARD_WRITE_KEY;
+ for(const body of [{board:fixture,rev:first.rev},{key,board:fixture,rev:'old'},{key,board:fixture,rev:first.rev}]){
+  assert.deepEqual(s.post(body),{ok:false,error:'legacy writer fenced'});
+ }
+ assert.equal(s.get().rev,first.rev);assert.equal(s.store.board_meta,undefined);
 });
-test('rejects externally loaded assets even for authorized writers',()=>{
- const s=create(),key='test-key'.repeat(5);
+test('rejects externally loaded assets in read-only compatibility snapshots',()=>{
  const bad={...fixture,objects:fixture.objects.map(x=>x.type==='image'?{...x,src:'https://example.invalid/pixel.png'}:x)};
- assert.equal(s.post({key,rev:'1000',board:bad}).ok,false);
+ assert.equal(create({},{raw:JSON.stringify(bad)}).get().ok,false);
 });
 
 test('anonymous get is blocked when login required',()=>{
@@ -58,7 +57,7 @@ test('private fallback only accepts the configured viewer token and cannot write
  }
  assert.equal(s.reads(),0);
  assert.equal(s.get().error,'login required');
- assert.equal(s.post({key:token,board:fixture}).error,'forbidden');
+ assert.equal(s.post({key:token,board:fixture}).error,'legacy writer fenced');
  const first=s.post({action:'read_view',token});
  assert.equal(first.board.objects.length,5);
  assert.deepEqual(s.post({action:'read_view',token,after:first.rev}),{ok:true,rev:first.rev,unchanged:true});
@@ -79,20 +78,19 @@ test('read action requires magic token',()=>{
  const ok=s.post({action:'read',token:'magic-token'.repeat(4)});
  assert.equal(ok.ok,true);assert.equal(ok.board.objects.length,5);
 });
-test('write fallback accepts magic token without revision',()=>{
- const s=create();
- const saved=s.post({key:'magic-token'.repeat(4),board:fixture});
- assert.equal(saved.ok,true);
- assert.equal(s.post({key:'wrong',board:fixture}).error,'forbidden');
+test('legacy raw write by magic token is fenced without touching the saved board',()=>{
+ const s=create(),before=s.get(),key=s.store.MAGIC_TOKEN;
+ assert.equal(s.post({key,board:fixture}).error,'legacy writer fenced');
+ assert.equal(s.post({key:'wrong',board:fixture}).error,'legacy writer fenced');
+ assert.equal(s.get().rev,before.rev);
 });
-test('saved board is loaded from chunked script properties without Drive',()=>{
- const s=create(),key='test-key'.repeat(5);
- const saved=s.post({key,board:fixture});assert.equal(saved.ok,true);
- const readsBefore=s.reads();
- s.clearCache();
+test('saved board is loaded from pre-existing chunked script properties without Drive',()=>{
+ const raw=JSON.stringify(fixture),s=create({board_meta:JSON.stringify({rev:'4242',chunks:2}),board_chunk_0:raw.slice(0,128),board_chunk_1:raw.slice(128)});
+ s.setNow(4242000);
  const loaded=s.get();
- assert.equal(loaded.ok,true);assert.equal(loaded.rev,saved.rev);
- assert.equal(loaded.board.objects.length,5);assert.equal(s.reads(),readsBefore);
+ assert.equal(loaded.ok,true);assert.equal(loaded.rev,'4242');
+ assert.equal(loaded.board.objects.length,5);assert.equal(s.reads(),0);
+ s.clearCache();assert.deepEqual(s.get(),loaded);assert.equal(s.reads(),0);
 });
 test('missing chunk is treated as empty when loading from properties',()=>{
  const raw=JSON.stringify({schema:1,demo:true,objects:[]});
@@ -146,7 +144,6 @@ test('unconfigured and non-board storage are rejected',()=>{
  assert.equal(create().getRaw(undefined).ok,true);
 });
 test('invalid boards and objects are rejected',()=>{
- const key='test-key'.repeat(5),s=create();
  const obj={id:'a',type:'rect',x:0,y:0,w:10,h:10};
  for(const board of [null,{schema:2,demo:true,objects:[]},{schema:1,demo:true,objects:'x'},
   {schema:1,demo:true,objects:Array(51).fill(obj)},
@@ -162,20 +159,18 @@ test('invalid boards and objects are rejected',()=>{
   {schema:1,demo:true,objects:[{...obj,type:'image',src:'data:image/gif;base64,AAAA'}]},
   {schema:1,demo:true,objects:[{...obj,type:'image'}]},
  ])
-  assert.equal(s.post({key,board}).ok,false,JSON.stringify(board)?.slice(0,60));
- const minimal=s.post({key,board:{schema:1,demo:true,objects:[obj]}});
+  assert.equal(create({},{raw:JSON.stringify(board)}).get().ok,false,JSON.stringify(board)?.slice(0,60));
+ const minimal=create({},{raw:JSON.stringify({schema:1,demo:true,objects:[obj]})}).get();
  assert.equal(minimal.ok,true);
 });
-test('malformed posts and busy lock are rejected',()=>{
- const s=create(),key='test-key'.repeat(5);
+test('malformed posts fail closed; accepted JSON cannot restart retired writers',()=>{
+ const s=create();
  assert.equal(s.postRaw(undefined).error,'invalid request');
  assert.equal(s.postRaw({postData:{contents:''}}).error,'invalid request');
  assert.equal(s.postRaw({postData:{contents:'x'.repeat(220001)}}).error,'invalid request');
  assert.equal(s.postRaw({postData:{contents:'not json'}}).error,'invalid request');
- assert.equal(s.post({key:123,board:fixture}).error,'forbidden');
- assert.equal(create({BOARD_WRITE_KEY:'short',MAGIC_TOKEN:'short'}).post({key:'short',board:fixture}).error,'forbidden');
- assert.equal(create({},{busy:true}).post({key,board:fixture}).error,'busy');
- assert.equal(s.post({key,rev:123,board:fixture}).error,'conflict');
+ assert.equal(s.post({key:123,board:fixture}).error,'legacy writer fenced');
+ assert.equal(create({},{busy:true}).post({key:s.store.BOARD_WRITE_KEY,board:fixture}).error,'legacy writer fenced');
 });
 test('magic and read reject short or missing configuration',()=>{
  assert.equal(create({MAGIC_TOKEN:'short'}).post({action:'magic',token:'short'}).error,'forbidden');
@@ -185,61 +180,45 @@ test('magic and read reject short or missing configuration',()=>{
 });
 test('board works when cache is unavailable or throws',()=>{
  for(const opts of [{noCache:true},{cacheThrows:true}]){
-  const s=create({},opts),key='test-key'.repeat(5);
+  const s=create({},opts);
   assert.equal(s.get().ok,true);
-  assert.equal(s.post({key,board:fixture}).ok,true);
   assert.equal(s.get().ok,true);
  }
 });
 
-test('cache write failures do not break load or save',()=>{
- const key='test-key'.repeat(5);
- const s=create({},{cachePutThrows:true});
- assert.equal(s.get().ok,true);
- assert.equal(s.post({key,board:fixture}).ok,true);
+test('cache write failures do not break Drive or persisted-property reads',()=>{
+ const s=create({},{cachePutThrows:true});assert.equal(s.get().ok,true);
  const raw=JSON.stringify({schema:1,demo:true,objects:[]});
  const m=create({board_meta:JSON.stringify({rev:'4242',chunks:1}),board_chunk_0:raw},{cachePutThrows:true});
  assert.equal(m.get().rev,'4242');
 });
 
-test('write_view reposts a board for the configured viewer token only',()=>{
+test('write_view is permanently fenced regardless of credential and lock',()=>{
  const token='viewer-token'.repeat(3),s=create({REQUIRE_LOGIN:'true',VIEW_TOKEN:token});
- for(const invalid of [undefined,'wrong',s.store.BOARD_WRITE_KEY,s.store.MAGIC_TOKEN])
-  assert.equal(s.post({action:'write_view',token:invalid,board:fixture}).error,'forbidden');
- assert.equal(s.post({action:'write_view',token,board:{...fixture,demo:false}}).ok,false);
- const saved=s.post({action:'write_view',token,board:fixture});
- assert.equal(saved.ok,true);assert.match(saved.rev,/^[0-9]+$/);
- const loaded=s.post({action:'read_view',token});
- assert.equal(loaded.rev,saved.rev);assert.equal(loaded.board.objects.length,5);
- assert.equal(create({VIEW_TOKEN:token},{busy:true}).post({action:'write_view',token,board:fixture}).error,'busy');
- for(const missing of ['','too-short'])
-  assert.equal(create({VIEW_TOKEN:missing}).post({action:'write_view',token:missing,board:fixture}).error,'forbidden');
+ for(const proof of [undefined,'wrong',s.store.BOARD_WRITE_KEY,s.store.MAGIC_TOKEN,token]){
+  assert.equal(s.post({action:'write_view',token:proof,board:fixture}).error,'legacy writer fenced');
+ }
+ assert.equal(s.store.board_meta,undefined);
+ assert.equal(create({VIEW_TOKEN:token},{busy:true}).post({action:'write_view',token,board:fixture}).error,'legacy writer fenced');
 });
 
-test('orientation survives both authenticated write paths, cache and property readback',()=>{
- const token='viewer-token'.repeat(4),s=create({VIEW_TOKEN:token}),key='test-key'.repeat(5);
- const read=()=>s.post({action:'read_view',token}).board;
- const portrait={schema:1,demo:true,orientation:'portrait',objects:[
+test('orientation and geometry survive seeded Drive and property reads',()=>{
+ const token='viewer-token'.repeat(4),portrait={schema:1,demo:true,orientation:'portrait',objects:[
   {id:'portrait',type:'text',x:30,y:1030,w:600,h:40,color:'#111111',text:'portrait'}
  ]};
- const landscape={...fixture,orientation:'landscape'};
- for(const [body,orientation] of [
-  [{key,board:portrait},'portrait'],
-  [{action:'write_view',token,board:landscape},'landscape'],
-  [{action:'write_view',token,board:portrait},'portrait'],
-  [{key,board:fixture},undefined]
- ]){
-  assert.equal(s.post(body).ok,true);
-  assert.equal(read().orientation,orientation);
-  s.clearCache();
-  assert.equal(read().orientation,orientation);
-  if(orientation==='portrait')assert.equal(read().objects[0].y,1030);
+ for(const [b,orientation] of [[portrait,'portrait'],[{...fixture,orientation:'landscape'},'landscape'],[fixture,undefined]]){
+  const a=create({VIEW_TOKEN:token},{raw:JSON.stringify(b)}),c=create({VIEW_TOKEN:token,board_meta:JSON.stringify({rev:'4242',chunks:1}),board_chunk_0:JSON.stringify(b)});
+  for(const s of [a,c]){
+   const read=()=>s.post({action:'read_view',token}).board;
+   assert.equal(read().orientation,orientation);
+   s.clearCache();assert.equal(read().orientation,orientation);
+   if(orientation==='portrait')assert.equal(read().objects[0].y,1030);
+  }
  }
  for(const orientation of ['invalid',null,42]){
-  assert.equal(s.post({key,board:{...fixture,orientation}}).ok,false);
-  assert.equal(s.post({action:'write_view',token,board:{...fixture,orientation}}).ok,false);
+  const s=create({VIEW_TOKEN:token},{raw:JSON.stringify({...fixture,orientation})});
+  assert.equal(s.post({action:'read_view',token}).ok,false);
  }
- assert.equal(read().orientation,undefined);
 });
 
 test('only verified Google owners can administer magic links',()=>{
@@ -262,7 +241,7 @@ test('owner can issue, rotate and revoke without changing other tokens or curren
  assert.equal(s.post({...cred,action:'magic_admin_rotate',expectedToken:prev,newToken}).token,newToken);
  assert.equal(s.post({action:'magic',token:prev}).error,'forbidden');
  assert.equal(s.post({action:'read',token:prev}).error,'forbidden');
- assert.equal(s.post({key:prev,board:fixture}).error,'forbidden');
+ assert.equal(s.post({key:prev,board:fixture}).error,'legacy writer fenced');
  assert.equal(s.post({action:'magic',token:newToken}).ok,true);
  assert.equal(s.post({...cred,action:'magic_admin_revoke',expectedToken:prev}).error,'conflict');
  const revoked=s.post({...cred,action:'magic_admin_revoke',expectedToken:newToken});assert.equal(revoked.ok,true);assert.equal(revoked.active,false);assert.equal(revoked.token,null);assert.equal(revoked.adminToken,undefined);

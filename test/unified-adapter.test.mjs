@@ -53,7 +53,7 @@ function fixture(options={}){
 const err=(r,error)=>assert.deepEqual(r,{ok:false,error});
 const ok=r=>{assert.equal(r.ok,true,JSON.stringify(r));return r;};
 
-test('staging and credential gates fail closed; dormant legacy APIs unchanged',()=>{
+test('staging and credential gates fail closed; dormant mode cannot reactivate old writes',()=>{
  for(const values of [
   {UNIFIED_JOURNAL_ENABLED:'false'},{UNIFIED_JOURNAL_ENV:'production'},{UNIFIED_JOURNAL_STAGING_SCRIPT_ID:''},
   {UNIFIED_JOURNAL_GENERATION:'invalid'},{UNIFIED_JOURNAL_KEY:'short'},{UNIFIED_JOURNAL_KEY:token},
@@ -67,8 +67,8 @@ test('staging and credential gates fail closed; dormant legacy APIs unchanged',(
  err(g.post('journal_pending_accept',{}, {token:'bad'}),'unified forbidden');
  err(g.post('journal_read'),'journal not initialized');
  const inactive=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});
- ok(inactive.post('write_view',{board:board('legacy')},{token}));
- assert.ok(inactive.values.board_meta);assert.equal(inactive.values[pointer],undefined);
+ err(inactive.post('write_view',{board:board('legacy')},{token}),'legacy writer fenced');
+ assert.equal(inactive.values.board_meta,undefined);assert.equal(inactive.values[pointer],undefined);
  const enabled=fixture();
  for(const action of ['write_view','history_put','history_update','history_delete','insert_history','history_restore_live','publish_fallback','fallback_ack','publish_view',undefined])err(enabled.post(action,{board:board('fenced')},{token}),'legacy writer fenced');
  assert.equal(enabled.values.board_meta,undefined);
@@ -298,7 +298,7 @@ test('ambiguous claim/release writes are confirmed only by exact readback; no im
 });
 
 
-test('all legacy board mutations recheck the stage fence after ScriptLock acquisition',()=>{
+test('all legacy board mutations are permanently fenced before the lock',()=>{
  const sample=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}}),b=sample.context.validate_(board('race')),stable=hash(b);
  const rawKey=sample.values.BOARD_WRITE_KEY,magicKey=sample.values.MAGIC_TOKEN;
  const cases=[
@@ -315,10 +315,10 @@ test('all legacy board mutations recheck the stage fence after ScriptLock acquis
  ];
  for(const [action,fields,auth] of cases){
   const f=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}}),before={...f.values};
-  f.fault.beforeLock=()=>{f.values.UNIFIED_JOURNAL_ENABLED='true';};
+  f.fault.beforeLock=()=>assert.fail('retired mutation must not acquire the lock');
   err(f.post(action,fields,auth),'legacy writer fenced');
-  assert.deepEqual(f.values,{...before,UNIFIED_JOURNAL_ENABLED:'true'},String(action));
-  assert.equal(f.calls.allocated,0);assert.equal(f.calls.folderReads,0);assert.equal(f.calls.released,1);
+  assert.deepEqual(f.values,before,String(action));
+  assert.equal(f.calls.allocated,0);assert.equal(f.calls.folderReads,0);assert.equal(f.calls.released,0);
  }
  // The same race must not fence the existing read-only fallback route.
  const f=fixture({values:{UNIFIED_JOURNAL_ENABLED:'false'}});
@@ -743,4 +743,16 @@ test('production-target configuration in VM is opt-in, exact project/deployment,
  ok(tr('legacy','prepared'));ok(tr('prepared','fenced'));ok(f.post('journal_init',{snapshot}));err(f.post('read_view',{}, {token}),'transport frozen');
  ok(tr('fenced','active'));assert.equal(ok(mode()).mode,'unified');assert.equal(ok(f.post('journal_read')).confirmed.digest,envelope.digest);assert.equal(ok(f.post('journal_read')).mode,'production-two-system');assert.equal(ok(f.post('journal_pending_read',{}, {token})).mode,'unified');
  assert.equal(ok(f.post('read_view',{}, {token})).id,envelope.state.records.at(-1).id);assert.equal(ok(f.post('fallback_get',{}, {token})).pending,null);err(f.post('write_view',{board:f.record(1,10).board},{token}),'legacy writer fenced');
+});
+
+test('all retired board mutation shapes reject before touching lock, files or properties in every transport mode',()=>{
+ const actions=[undefined,'legacy_raw','write_view','publish_view','history_put','history_update','history_delete','insert_history','history_prepare_edit','history_restore_info','history_restore_live','publish_fallback','fallback_ack'];
+ for(const settings of [{UNIFIED_JOURNAL_ENABLED:'false'},{},{UNIFIED_JOURNAL_ENV:'production'}]){
+  const f=fixture({values:settings}),before={...f.values},beforeCalls={...f.calls};
+  f.fault.beforeLock=()=>assert.fail('retired route should not acquire the lock');
+  for(const action of actions)for(const auth of [{token},{key:f.values.BOARD_WRITE_KEY},{key:f.values.MAGIC_TOKEN},{}]){
+   err(f.post(action,{board:board('older payload'),rev:'123',id:id(1),postId:opId(1)},auth),'legacy writer fenced');
+  }
+  assert.deepEqual(f.values,before);assert.deepEqual(f.calls,beforeCalls);assert.equal(f.files.size,0);
+ }
 });

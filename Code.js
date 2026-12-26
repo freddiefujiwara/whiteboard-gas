@@ -28,14 +28,7 @@ function validate_(s) {
  })};
 }
 
-// Direct storage: POST saves to cache + chunked script properties, no Drive
-// write on the hot path. Drive board.json is only the initial seed/fallback.
-function saveBoard_(p,rev,board){
- const raw=JSON.stringify(board),props={board_meta:JSON.stringify({rev,chunks:Math.ceil(raw.length/8000)})};
- for(let i=0;i*8000<raw.length;i++)props['board_chunk_'+i]=raw.slice(i*8000,(i+1)*8000);
- p.setProperties(props);
- try{cache_()?.put('board:current',JSON.stringify({rev,board}),21600);}catch(_){}
-}
+// The retired writer's persisted board remains available to compatibility readers.
 function loadBoard_(p,id){
  const hit=cache_()?.get('board:current');
  if(hit)return JSON.parse(hit);
@@ -213,14 +206,8 @@ function doGet(e) {
   },true);
  } catch (_) {return json_({ok:false,error:'試作ボードを読み込めません。'});}
 }
-// A caller may pass the fast pre-lock check while waiting for the
-// same ScriptLock that an operator uses to fence the old writer. Every
-// board mutation rechecks this predicate after acquiring its own lock.
-function legacyWriterFenced_(p){
- return unifiedProductionConfigured_(p)||unifiedCutoverConfigured_(p)||p.getProperty('UNIFIED_JOURNAL_ENABLED')==='true'&&unifiedFence_(p);
-}
 function doPost(e) {
- let lock; try {
+ try {
   const {p,id}=config_(), raw=e?.postData?.contents;
   if(!raw||raw.length>220000)return json_({ok:false,error:'invalid request'});
   const body=JSON.parse(raw);
@@ -241,35 +228,12 @@ function doPost(e) {
     return json_({ok:true,rev:cur.rev,board:cur.board,serverTime:Date.now()});
    });
   }
-  // Isolated staging fence: old board mutation routes must not compete.
-  // Disabled deployments preserve their existing API exactly.
-  // Reject retired telemetry explicitly, including requests carrying an old
-  // write key. Never let it fall through to the legacy board writer.
+  // Reject retired mutations even if the old keys or transport flags remain configured.
   if(body?.action==='render_timing')return json_({ok:false,error:'render timing retired'});
-  if(legacyWriterFenced_(p)&&!['history_list','history_get','fallback_get'].includes(body?.action))return json_({ok:false,error:'legacy writer fenced'});
-  if(body?.action==='write_view'){
-   const viewToken=p.getProperty('VIEW_TOKEN');
-   if(!viewToken||viewToken.length<32||body.token!==viewToken)return json_({ok:false,error:'forbidden'});
-   const board=validate_(body.board);
-   lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
-   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-   const rev=String(Date.now());
-   saveBoard_(p,rev,board);
-   return json_({ok:true,rev});
-  }
-  if(['history_list','history_get','history_put','history_delete','history_update','history_prepare_edit','history_restore_info','history_restore_live','insert_history'].includes(body?.action))return history_(p,body);
-  if(['publish_fallback','fallback_get','fallback_ack'].includes(body?.action))return fallback_(p,body);
-  const key=p.getProperty('BOARD_WRITE_KEY'), magic=p.getProperty('MAGIC_TOKEN');
-  if(typeof body.key!=='string'||!((key&&key.length>=32&&body.key===key)||(magic&&magic.length>=32&&body.key===magic)))return json_({ok:false,error:'forbidden'});
-  const board=validate_(body.board);
-  lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
-  if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-  const cur=loadBoard_(p,id);
-  if(body.rev!==undefined&&(typeof body.rev!=='string'||body.rev!==cur.rev))return json_({ok:false,error:'conflict'});
-  const rev=String(Date.now());
-  saveBoard_(p,rev,board);
-  return json_({ok:true,rev});
- } catch (_) {return json_({ok:false,error:'invalid request'});}finally{if(lock?.hasLock())lock.releaseLock();}
+  if(['history_list','history_get'].includes(body?.action))return history_(p,body);
+  if(body?.action==='fallback_get')return fallback_(p,body);
+  return json_({ok:false,error:'legacy writer fenced'});
+ } catch (_) {return json_({ok:false,error:'invalid request'});}
 }
 
 function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=invalid',{muteHttpExceptions:true});}
@@ -288,7 +252,6 @@ function historyId_(board){
  const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(board),Utilities.Charset.UTF_8);
  return digest.map(b=>(b&255).toString(16).padStart(2,'0')).join('');
 }
-function historySort_(entries){return entries.sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id));}
 function historyIndex_(p){return JSON.parse(p.getProperty(HISTORY_INDEX_KEY_)||'[]');}
 function historyMeta_(e){return {id:e.id,rev:e.rev,...(e.inserted?{inserted:true}:{}),...(e.contentId?{contentId:e.contentId}:{})};}
 function historySnapshot_(entry){
@@ -313,7 +276,7 @@ function historyRead_(p,body){
   const current=historyCurrentEntry_(p,body.id);
   if(!current)return json_({ok:false,error:'not found'});
   if(JSON.stringify(current)!==JSON.stringify(entry))continue;
-  return json_(snapshot.ok&&body.edit===true?{...snapshot,editable:true}:snapshot);
+  return json_(snapshot);
  }
  return json_({ok:false,error:'busy'});
 }
@@ -322,158 +285,27 @@ function historyPrivate_(resource){
  const owner=resource.getOwner().getEmail();
  return ![...resource.getViewers(),...resource.getEditors()].some(user=>user.getEmail()!==owner);
 }
-function historyFolder_(p){
- const existing=p.getProperty(HISTORY_FOLDER_KEY_);
- if(existing){
-  const folder=DriveApp.getFolderById(existing);
-  if(!historyPrivate_(folder))throw Error('history folder not private');
-  return folder;
- }
- const folder=DriveApp.createFolder('whiteboard-private-history');
- p.setProperties({[HISTORY_FOLDER_KEY_]:folder.getId()});
- return folder;
-}
 function history_(p,body){
  const token=p.getProperty('VIEW_TOKEN');
- const writeKey=p.getProperty('BOARD_WRITE_KEY'),magic=p.getProperty('MAGIC_TOKEN');
- const byKey=body.action==='insert_history'&&typeof body.key==='string'&&((writeKey&&writeKey.length>=32&&body.key===writeKey)||(magic&&magic.length>=32&&body.key===magic));
- if(!byKey&&(!token||token.length<32||body.token!==token))return json_({ok:false,error:'forbidden'});
- // Recovery is a privileged bridge operation. A public/viewer/magic-link
- // credential alone cannot authorize removing an arbitrary tombstone.
- if(body.action==='history_restore_info'||body.action==='history_restore_live'){
-  // The distributor key may be different from the ordinary posting key.
-  // An explicitly configured recovery key is exclusive (even if invalid);
-  // use the legacy write key only when the new property is absent.
-  const recoveryKey=p.getProperty('HISTORY_RESTORE_KEY')??writeKey;
-  if(!recoveryKey||recoveryKey.length<32||recoveryKey===token||recoveryKey===magic||typeof body.key!=='string'||body.key!==recoveryKey)return json_({ok:false,error:'forbidden'});
- }
+ if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
  if(body.action==='history_list')return legacyCutoverRead_(p,body,()=>{
   const entries=historyIndex_(p).map(historyMeta_);
   if(body.knownIds===undefined)return json_({ok:true,entries});
   if(!Array.isArray(body.knownIds)||body.knownIds.length>HISTORY_LIMIT_||!body.knownIds.every(validHistoryId_))return json_({ok:false,error:'invalid ids'});
   return json_({ok:true,entries,deletedIds:body.knownIds.filter(id=>historyDeleted_(p,id))});
  });
- // Explicit recovery preview: never registers a board and never changes a
- // deletion marker. A concurrent change is checked again at restore time.
- if(body.action==='history_restore_info'){
-  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  const tombstone=p.getProperty(HISTORY_DELETED_PREFIX_+body.id);
-  return tombstone?json_({ok:true,tombstone}):json_({ok:false,error:'history restore changed'});
- }
- if(body.action==='history_delete'){
-  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
-  try{
-   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-   if(historyDeleted_(p,body.id))return json_({ok:true,deleted:true});
-   const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
-   // Also allow a local-only figure that has not yet been archived.
-   // Leave a permanent per-ID tombstone so offline devices cannot resurrect the figure.
-   p.setProperties({[HISTORY_DELETED_PREFIX_+body.id]:Utilities.getUuid(),[HISTORY_INDEX_KEY_]:JSON.stringify(index.filter(e=>e.id!==body.id))});
-   if(entry){try{DriveApp.getFileById(entry.fileId).setTrashed(true);}catch(_){}}
-   return json_({ok:true,deleted:true});
-  }finally{lock.releaseLock();}
- }
- if(body.action==='history_get'){
-  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  return legacyCutoverRead_(p,body,()=>historyRead_(p,body));
- }
- if(body.action==='history_update'){
-  if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
-  if(!validHistoryId_(body.expectedContentId))return json_({ok:false,error:'invalid content id'});
-  const board=validate_(body.board);
-  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
-  try{
-   if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-   if(historyDeleted_(p,body.id))return json_({ok:false,error:'not found'});
-   const index=historyIndex_(p),entry=index.find(e=>e.id===body.id);
-   if(!entry)return json_({ok:false,error:'not found'});
-   const snapshot=historySnapshot_(entry);
-   if(!snapshot.ok)return json_(snapshot);
-   const contentId=historyId_(board),current=entry.contentId??entry.id;
-   // Identical retry is safe even if a previous response was lost.
-   if(contentId===current)return json_({ok:true,entry:historyMeta_(entry)});
-   if(body.expectedContentId!==current)return json_({ok:false,error:'history conflict'});
-   // Stage in the same private folder; swap the index before retiring the old file.
-   const file=historyFolder_(p).createFile(entry.id+'.json',JSON.stringify(board),'application/json');
-   const previousFile=entry.fileId;
-   try{
-    entry.fileId=file.getId();entry.contentId=contentId;
-    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(index)});
-   }catch(e){try{file.setTrashed(true);}catch(_){}throw e;}
-   try{DriveApp.getFileById(previousFile).setTrashed(true);}catch(_){}
-   return json_({ok:true,entry:historyMeta_(entry)});
-  }finally{lock.releaseLock();}
- }
- const inserting=body.action==='insert_history',preparing=body.action==='history_prepare_edit',restoring=body.action==='history_restore_live';
- if(!inserting&&(typeof body.rev!=='string'||!/^\d{1,13}$/.test(body.rev)||Number(body.rev)<=0))return json_({ok:false,error:'invalid revision'});
- const board=validate_(body.board),id=historyId_(board);
- if((preparing||restoring)&&(body.id!==id||body.expectedContentId!==id))return json_({ok:false,error:'invalid id'});
- const entry={id,rev:inserting?'0':body.rev,...(inserting||body.inserted===true?{inserted:true}:{})};
- const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
- try{
-  if(legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-  // Edit admission is opt-in and never evicts other figures, even if the
-  // archive fills between the distributor's read and this locked operation.
-  if(preparing||restoring){
-   const markerKey=HISTORY_DELETED_PREFIX_+id,marker=p.getProperty(markerKey);
-   if(restoring){
-    // Generation comparison is exact, including legacy marker '1'. Never
-    // clear a newer deletion, or silently turn a retry into a fresh insert.
-    if(!marker||body.expectedTombstone!==marker)return json_({ok:false,error:'history restore changed'});
-   }else if(marker)return json_({ok:false,error:'history deleted'});
-   const index=historyIndex_(p),found=index.find(e=>e.id===id);
-   if(found){
-    if(restoring)return json_({ok:false,error:'history restore changed'});
-    const snapshot=historySnapshot_(found);
-    return snapshot.ok?json_({ok:true,retained:true,entry:historyMeta_(found)}):json_(snapshot);
-   }
-   if(index.length>=HISTORY_LIMIT_)return json_({ok:false,error:'history capacity'});
-   const file=historyFolder_(p).createFile(id+'.json',JSON.stringify(board),'application/json');
-   try{
-    // Commit the restored pointer and clear its exact marker in one
-    // property update under the same lock; failure retires only the new file.
-    p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_([...index,{id,rev:body.rev,fileId:file.getId()}])),...(restoring?{[markerKey]:''}:{})});
-   }catch(e){try{file.setTrashed(true);}catch(_){}throw e;}
-   return json_({ok:true,retained:true,entry:{id,rev:body.rev}});
-  }
-  if(historyDeleted_(p,id))return json_({ok:true,retained:false,deleted:true,entry});
-  const index=historyIndex_(p),found=index.find(e=>e.id===id);
-  if(inserting)entry.rev=String(Math.max(Date.now(),...index.map(e=>Number(e.rev)+1)));
-  if(found){
-   // A cached original must never move or overwrite an edited historical entry.
-   if(found.contentId)return inserting?json_({ok:false,error:'history id already in use'}):json_({ok:true,retained:true,entry:historyMeta_(found)});
-   if(inserting){found.rev=entry.rev;found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});return json_({ok:true,retained:true,inserted:true,entry:historyMeta_(found)});}
-   if(entry.inserted&&!found.inserted){found.inserted=true;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
-   // A restored version can have a later live revision. Keep the original
-   // observed history position instead of moving it to the front of the list.
-   if(Number(entry.rev)<Number(found.rev)){found.rev=entry.rev;p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(historySort_(index))});}
-   return json_({ok:true,retained:true,entry:historyMeta_(found)});
-  }
-  const sorted=historySort_([...index,entry]);
-  if(sorted.indexOf(entry)>=HISTORY_LIMIT_)return json_({ok:true,retained:false,entry});
-  const file=historyFolder_(p).createFile(id+'.json',JSON.stringify(board),'application/json');
-  entry.fileId=file.getId();
-  const kept=sorted.slice(0,HISTORY_LIMIT_),removed=sorted.slice(HISTORY_LIMIT_);
-  p.setProperties({[HISTORY_INDEX_KEY_]:JSON.stringify(kept)});
-  // Prune only files created and tracked by this history index. Updating the
-  // index comes first so a failed trash cannot leave a broken published link.
-  for(const old of removed){try{DriveApp.getFileById(old.fileId).setTrashed(true);}catch(_){}}
-  return json_({ok:true,retained:true,...(inserting?{inserted:true}:{}),entry:historyMeta_(entry)});
- }finally{lock.releaseLock();}
+ if(!validHistoryId_(body.id))return json_({ok:false,error:'invalid id'});
+ return legacyCutoverRead_(p,body,()=>historyRead_(p,body));
 }
 
-// Fallback is a single explicit pending submission, NOT the current board.
-// No periodic copy of board.json; successful/obsolete submissions leave only
-// a small high-water receipt, protecting retries and out-of-order requests.
+// Compatibility read of pre-existing pending data. Do not enqueue or acknowledge it here.
 const FALLBACK_KEY_='whiteboard_pending_post';
 function fallback_(p,body){
  const token=p.getProperty('VIEW_TOKEN');
  if(!token||token.length<32||body.token!==token)return json_({ok:false,error:'forbidden'});
  const lock=LockService.getScriptLock();if(!lock.tryLock(1500))return json_({ok:false,error:'busy'});
  try{
-  if(body.action!=='fallback_get'&&legacyWriterFenced_(p))return json_({ok:false,error:'legacy writer fenced'});
-  if(body.action==='fallback_get')return legacyCutoverReadLocked_(p,body,()=>{
+  return legacyCutoverReadLocked_(p,body,()=>{
    const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
    if(!existing||!existing.fileId)return json_({ok:true,pending:null});
    const f=DriveApp.getFileById(existing.fileId);
@@ -482,25 +314,5 @@ function fallback_(p,body){
    if(historyId_(board)!==existing.hash)throw Error('invalid pending');
    return json_({ok:true,pending:{postId:existing.postId,submittedAt:existing.submittedAt,board}});
   });
-  const existing=JSON.parse(p.getProperty(FALLBACK_KEY_)||'null');
-  if(typeof body.postId!=='string'||!/^[a-f0-9-]{36}$/i.test(body.postId))return json_({ok:false,error:'invalid post'});
-  if(body.action==='fallback_ack'){
-   if(!existing||existing.postId!==body.postId||!existing.fileId)return json_({ok:true,cleared:false});
-   const fileId=existing.fileId;delete existing.fileId;
-   p.setProperties({[FALLBACK_KEY_]:JSON.stringify(existing)});
-   try{DriveApp.getFileById(fileId).setTrashed(true);}catch(_){}
-   return json_({ok:true,cleared:true});
-  }
-  if(!Number.isSafeInteger(body.submittedAt)||body.submittedAt<=0||body.submittedAt>Date.now()+60000)return json_({ok:false,error:'invalid post'});
-  const board=validate_(body.board),hash=historyId_(board);
-  if(existing?.postId===body.postId){
-   if(existing.hash!==hash||existing.submittedAt!==body.submittedAt)return json_({ok:false,error:'post id conflict'});
-   return json_({ok:true,queued:!!existing.fileId,duplicate:true});
-  }
-  if(existing&&body.submittedAt<=existing.submittedAt)return json_({ok:true,superseded:true});
-  const file=historyFolder_(p).createFile('pending-'+body.postId+'.json',JSON.stringify(board),'application/json');
-  p.setProperties({[FALLBACK_KEY_]:JSON.stringify({postId:body.postId,submittedAt:body.submittedAt,hash,fileId:file.getId()})});
-  if(existing?.fileId){try{DriveApp.getFileById(existing.fileId).setTrashed(true);}catch(_){}}
-  return json_({ok:true,queued:true});
  }finally{lock.releaseLock();}
 }
