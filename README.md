@@ -1,50 +1,15 @@
-# whiteboard-gas — 通話ホワイトボード（保存側・最小試作）
+# whiteboard-gas — ホワイトボード
 
-Google Driveの専用ファイル `API/whiteboard/board.json` を読み書きする
-Apps Scriptです。表示側は
-[whiteboard](https://github.com/freddiefujiwara/whiteboard) です。
-
-**閲覧には認証がないため、この版にはダミー情報だけを置いてください。**
-仕事や通話の実データを入れる本番には認証を追加します。書き込みキーは
-スクリプトプロパティと権限のある呼び出し側だけで管理し、
-フロント・公開ファイル・URL・チャットには入れません。
-
-## API
-
-- GET `/exec?after=<前回のrev>` → `{ok,rev,board}`。
-  同じ版なら `{ok,rev,unchanged:true}` のみで、ファイル本文を読みません。
-- POST `/exec` → JSON本文 `{key,rev,board}`。
-  `rev` は先に行ったGETで受け取ったものです。更新競合はエラーになります。
-  タイムアウト時に自動再送せず、GETで版を確認してください。
-- `board.json` の形式は `{schema:1,demo:true,objects:[...]}`。
-  固定座標1200×675で `rect/text/line/image` に対応し、外部画像URLは
-  受け付けません。
-
-## セットアップ
-
-1. Google Driveの `API/whiteboard/` フォルダ内に、スタンドアロン
-   Apps Scriptプロジェクト `whiteboard-gas` を作り、`Code.js` の内容を
-   `Code.gs` へ、`appsscript.json` をマニフェストへ配置します。
-2. スクリプトプロパティ `BOARD_JSON_FILE_ID`（ダミーJSONのファイルID）、
-   `SYNTHETIC_DEMO_ENABLED=true`、`BOARD_WRITE_KEY`（十分長い秘密値）を
-   設定します。書き込みキーの値はリポジトリに書きません。
-3. ダミー専用の新規デプロイで、実行ユーザー「自分」、アクセスできる
-   ユーザー「全員（匿名を含む）」として公開します。組織の設定が
-   匿名アクセスを許可しない場合は、公開範囲を変更せず認証を追加してください。
-4. 新規GASで正しく読めること、キーなしの書き込みが拒否されることを
-   確認します。
-
-Googleスライド連携、PNG生成、閲覧ログインは試作の対象外です。
-
-## テスト
+表示側は [whiteboard](https://github.com/freddiefujiwara/whiteboard) です。
+現在の保存・編集・削除は、統一ジャーナルと配信サーバーで扱います。
+以前のGAS書き込み形式は、旧設定や鍵が残っていても受け付けません。
+以前のデータやURLは書き換えず、必要な読み取り互換経路だけを維持します。
+通常の運用では統一方式の `transport_mode` とジャーナルAPIを使ってください。
 
 ```sh
 npm test
+npm run coverage
 ```
-
-GASとDriveを模擬し、変更なし、書き込み許可・競合、外部画像の拒否を
-確認します。実際のGASへのデプロイは、現段階ではApps Scriptエディタから
-手動で行います。
 
 ### Local rendering measurements
 The viewer measures draw/receive timing only in its browser/test process.
@@ -58,17 +23,12 @@ are deployed, and do not delete the spreadsheet.
 ボードJSONの `orientation` は任意です。`landscape`（1200×675）または `portrait`（675×1200）を指定できます。未指定は従来の横長として扱い、保存・読み戻し・履歴の再投稿では指定された向きを保持します。認証・リビジョン制御は変更しません。
 
 
-## Shared history (authenticated, separate from live board)
+## 旧クライアントの読み取り互換
 
-History requires the existing 32+ character `VIEW_TOKEN`; there is no public history GET. Stored files stay in an app-created private Drive folder. The index retains 20 entries ordered by the original revision. An entry's `id` is its stable URL reference, initially the SHA-256 of the validated Board JSON. After an in-place edit, `contentId` is the SHA-256 of the current validated JSON. Verify a read against `contentId ?? id`. Existing entries need no migration. Neither `history_put` nor an in-place edit writes the live board, SSE, fallback queue, or `board_meta`.
-
-- `history_list`: `{action, token}` → `{ok, entries:[{id,rev}]}`
-- `history_get`: `{action, token, id, edit?:true}` → `{ok, entry:{id,rev,board,contentId?}, editable?:true}`. `editable` is returned only when requested on an existing, readable snapshot.
-- `history_update`: `{action, token, id, expectedContentId, board}` → `{ok, entry:{id,rev,inserted?,contentId?}}`. Saves the existing entry in place. A stale digest returns `history conflict`; an identical retry is safe. New JSON is saved privately before the index switches; the old file then goes to Trash. `BOARD_WRITE_KEY` and `MAGIC_TOKEN` are not accepted for updates. Do not reuse an edited entry's original digest to insert another copy under its occupied URL.
-- Readers that assume `id === SHA256(board)` must support `contentId` before reading edited snapshots. History edits are available to authenticated viewers without an additional rollout setting. Rolling GAS back to code without `contentId` support after the first edit will make edited records unreadable. Unedited records are unaffected.
-- `history_put`: `{action, token, rev, board}` → `{ok, retained, entry:{id,rev}}`
-- `history_prepare_edit`: distributor-only workflow, `{action, token, id, expectedContentId, rev, board}` → `{ok,retained:true,entry:{id,rev,contentId?}}`. The distributor verifies that this is the unchanged live figure before sending it. Both digests must equal the SHA-256 of the validated original board. Under the script lock, the same authenticated history access and tombstone rules apply, and a new entry is admitted only if a free slot exists. Existing snapshots remain unchanged, even when the archive is full. A new entry at capacity returns `history capacity` without creating or evicting any files; a tombstone returns `history deleted`. This action is separate from ordinary retention/rotation so older GAS deployments fail closed. The subsequent edit still uses `history_update` and CAS.
-- Explicit recovery of a tombstoned current live figure uses two separate actions. `history_restore_info` with `{action,token,key,id}` only returns the current tombstone generation and never writes; the distributor verifies current live identity and asks the owner to confirm. Then `history_restore_live` with `{action,token,key,id,expectedContentId,rev,board,expectedTombstone}` admits only the unchanged original if the exact generation is still tombstoned and capacity is available. It atomically installs the original and clears its marker without evicting other entries. A newer deletion or an already restored/missing marker returns `history restore changed`; full capacity returns `history capacity`. Deletion retries retain the same generation; any new deletion after restoration uses a fresh UUID. Legacy markers of `1` are accepted. Ordinary archive synchronization and editing never clear tombstones. Both recovery actions require the authenticated view token **and** a private key matching the distributor's existing write-key. Configure the GAS Script Property `HISTORY_RESTORE_KEY` to that private value if it differs from the normal GAS posting key. Use `BOARD_WRITE_KEY` only if `HISTORY_RESTORE_KEY` is absent (backward compatibility). An explicit but empty, short, incorrect or unsafe recovery key never falls back. The recovery key must be at least 32 characters and distinct from `VIEW_TOKEN` and `MAGIC_TOKEN`; it must never be sent to browsers or included in magic links. Do not change `BOARD_WRITE_KEY`, `VIEW_TOKEN`, or `MAGIC_TOKEN` to enable recovery. Other APIs do not accept the dedicated recovery key.
+- `read`、`read_view`、`history_list`、`history_get`、`fallback_get` の認証と、統一切替後の確定データへの読み取り投影を維持します。`REQUIRE_LOGIN` および旧管理ページの既存の拒否動作は変えません。
+- 履歴URLの安定IDは変えません。編集済みの図は `contentId ?? id` で内容を確認します。旧APIでは編集可能とは表示しません。
+- 旧GASの書き込み・履歴操作・保留操作（生の `{key,rev,board}`、`write_view`、`history_put`、`history_update`、`history_delete`、`history_prepare_edit`、`history_restore_info`、`history_restore_live`、`insert_history`、`publish_fallback`、`fallback_ack`）は常に `legacy writer fenced` です。
+- 旧ファイル、プロパティ、保留マーカーは移行確認のため残します。切替時に保留が空であることの確認も変えません。
 
 ## 鍵画面の Google 認証
 
@@ -101,13 +61,13 @@ The revised prototype defines latest exclusively as the chronological
 history tail (null if empty); it never persists a separate latest/live ID.
 New publication/insertion appends, editing preserves order and deleting
 derives latest again. Display selection is separate ephemeral viewer state.
-The existing deployed legacy API above remains unchanged.
+The compatibility read API above remains unchanged. Legacy mutations are permanently fenced.
 
 ## Unified journal adapter (isolated staging opt-in only)
 
 **Disabled by default. Do not enable on production.** This actual Apps Script
 adapter is an isolated staging capability; it does not migrate, copy or
-overwrite existing live/history data. The old API above remains unchanged
+overwrite existing live/history data. Compatibility reads remain available
 when disabled. See [unified storage contract](prototype/UNIFIED-JOURNAL.md)
 and [pending fallback contract](prototype/PENDING-FALLBACK.md).
 
