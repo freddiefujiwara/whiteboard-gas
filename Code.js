@@ -48,13 +48,14 @@ function cache_(){try{return CacheService.getScriptCache();}catch(_){return null
 
 // Google login gate: verify an ID token, then hand out the realtime
 // endpoint and view token. Nothing private is in the public frontend.
+// Legacy (pre-session) auth path: same local JWT verification as
+// verifiedGoogleAccount_ below, plus the shared allowlist. Google
+// ID tokens are verified locally (RS256 against Google's published
+// keys; tokeninfo is never called), so sign-in keeps working while
+// the account-wide UrlFetch quota is exhausted.
 function ownerCredential_(p,credential){
- const clientId=p.getProperty('GOOGLE_CLIENT_ID'), owners=(p.getProperty('OWNER_EMAILS')||p.getProperty('OWNER_EMAIL')||'').split(',').map(x=>x.trim()).filter(Boolean);
- if(!clientId||!owners.length||typeof credential!=='string'||!credential)return false;
- const res=UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token='+encodeURIComponent(credential),{muteHttpExceptions:true});
- if(res.getResponseCode()!==200)return false;
- const info=JSON.parse(res.getContentText());
- return info.aud===clientId&&owners.includes(info.email)&&info.email_verified==='true';
+ const account=verifiedGoogleAccount_(p,credential);
+ return Boolean(account&&allowedEmails_(p).includes(account.email));
 }
 // One allowlist for viewing, posting, and key management. There is no
 // separate deployer-only rule: every verified Google account on
@@ -65,14 +66,51 @@ function allowedEmails_(p){
 }
 const ADMIN_ISSUERS=['accounts.google.com','https://accounts.google.com'];
 const GOOGLE_KEYS='https://www.googleapis.com/oauth2/v3/certs';
-function googleKeys_(){
+// Public keys only (fetched 2026-12-28 JST), so a fresh deploy can
+// verify sign-ins before GOOGLE_JWKS_JSON is seeded and even while
+// UrlFetch is exhausted. Rotation is handled by the fetch above.
+const EMBEDDED_GOOGLE_JWKS_ = {
+  keys: [
+    {
+      kid: '943a3a5d7d919625a454e489b75c29adab57acba',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: 'pIpnzA2ezyEERJSxiqpLBmMeIqATH-V6iuBtKIibXEyYovujrx8niqTeO6RIyXT6uDUUv0V2kJ8V_iWYFxzXY1BqK9IfcAmjg0XUDoyTVkoyLsF0gj299LH-zw5vCvy8jmamFIZKAbKcQ5hpHvSittM1vl-6vVL-i2GxyGbMA9aY6Hq15NylS1t7ELTYfQimlnvxcb7_DM0cuS5U1SfbCZMCpKhh0nrSlYds240oxpCJOV2rBahs_Ea5c7tezS1nwVC9W_E-bR9TF6BHkC_fv-E8DcWfkI_6geaJzBhINNxBfjx-w1-WUp2Jz3YYFWEfeQjxMqu-Fg6cGxwk7V16uQ',
+    },
+    {
+      kid: '9e7b714e8bfb4ef03bac2570eb322bfb7d686ee9',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: '7O_xgke58DhpSDJRmIMm-u4fcgxyybcqhkKLHesjVvRuhcxYWFUDkb4elTCgEZGH35JXHK0BDZzA1IDuNdum6wnHFC9emCtE0j781ZPVdpK40qBB_tCk05iJrBaeL92Ep4AznwgCUI0ETQkZHnRcHDn2u-XDlABu1a9nfi3ZNL-JYZEBioielRWvIST64Q7EADp8VglvLQTTNcIYXYSoySBlI4YLipMwJYlw49Skac2IunodvJB6z8Z8VcZKvM87uC00CZMfi6ZuIN7Qjval66BIgamM4sJ6W6aUHDFfCiDOuEQtsXo5ItWg70fItLeTpss1_pJdxkM0nzfx6ccmQQ',
+    },
+  ],
+};
+function jwksKeys_(raw){
+ try{const keys=(typeof raw==='string'?JSON.parse(raw):raw)?.keys;return Array.isArray(keys)?keys:[];}catch(_){return[];}
+}
+// Key lookup order: GOOGLE_JWKS_JSON script property, embedded
+// snapshot, CacheService, and only then one UrlFetch for an unknown
+// kid (key rotation), whose fresh JWKS is cached back to the
+// property and CacheService. A failed fetch throws, so verification
+// fails closed; there is no tokeninfo fallback.
+function googleKeys_(p,kid){
+ const stored=jwksKeys_(p.getProperty('GOOGLE_JWKS_JSON'));
+ if(stored.some(key=>key.kid===kid))return stored;
+ const embedded=jwksKeys_(EMBEDDED_GOOGLE_JWKS_);
+ if(embedded.some(key=>key.kid===kid))return embedded;
  const cache=cache_(),id='google:openid:certs';
- const hit=cache?.get(id);
- if(hit)return JSON.parse(hit);
+ const cached=jwksKeys_(cache?.get(id));
+ if(cached.some(key=>key.kid===kid))return cached;
  const res=UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true});
  if(res.getResponseCode()!==200)throw Error('google auth unavailable');
- const keys=JSON.parse(res.getContentText()).keys;
- cache?.put(id,JSON.stringify(keys),300);
+ const text=res.getContentText(),keys=jwksKeys_(text);
+ if(!keys.length)throw Error('google auth unavailable');
+ p.setProperties({GOOGLE_JWKS_JSON:text});
+ cache?.put(id,text,300);
  return keys;
 }
 function verifiedGoogleAccount_(p,credential){
@@ -83,9 +121,11 @@ function verifiedGoogleAccount_(p,credential){
  let header,claims;
  try{header=JSON.parse(WhiteboardJwt.decode(parts[0]));claims=JSON.parse(WhiteboardJwt.decode(parts[1]));}catch(_){return null;}
  if(header?.alg!=='RS256'||typeof header.kid!=='string'||!claims||claims.aud!==aud||!ADMIN_ISSUERS.includes(claims.iss)||!Number.isSafeInteger(claims.exp)||claims.exp<=Date.now()/1000)return null;
+ if(claims.nbf!==undefined&&(!Number.isSafeInteger(claims.nbf)||claims.nbf>Date.now()/1000+60))return null;
+ if(claims.iat!==undefined&&(!Number.isSafeInteger(claims.iat)||claims.iat>Date.now()/1000+300))return null;
  if(claims.email_verified!==true||typeof claims.email!=='string')return null;
  const email=claims.email.toLowerCase();
- const key=googleKeys_().find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
+ const key=googleKeys_(p,header.kid).find(key=>key.kid===header.kid&&key.kty==='RSA'&&key.alg==='RS256'&&key.use==='sig');
  if(!key)return null;
  try{return WhiteboardJwt.verify(key,parts[0]+'.'+parts[1],parts[2])?{email,exp:claims.exp}:null;}catch(_){return null;}
 }
@@ -236,7 +276,11 @@ function doPost(e) {
  } catch (_) {return json_({ok:false,error:'invalid request'});}
 }
 
-function authorize(){UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?id_token=invalid',{muteHttpExceptions:true});}
+// Run manually in the Apps Script editor to grant the
+// script.external_request scope declared in appsscript.json.
+// Fetching Google's public JWKS exercises UrlFetch without sending
+// any credential; it is not part of sign-in verification.
+function authorize(){UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true});}
 
 
 // History is independent of the live board. Only authenticated viewers can

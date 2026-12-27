@@ -98,45 +98,76 @@ test('missing chunk is treated as empty when loading from properties',()=>{
  const loaded=s.get();
  assert.equal(loaded.ok,true);assert.equal(loaded.rev,'4242');assert.equal(s.reads(),0);
 });
-const authInfo={aud:'client-id',email:'owner@example.invalid',email_verified:'true'};
-function authCreate(info=authInfo,code=200,extra={}){
- return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com, owner@example.invalid',...extra},
-  {fetch:()=>({getResponseCode:()=>code,getContentText:()=>JSON.stringify(info)})});
+const seededJwks=JSON.stringify({keys:[jwk]});
+function authCreate(extra={}){
+ return create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com, owner@example.invalid',GOOGLE_JWKS_JSON:seededJwks,...extra});
 }
-test('auth returns endpoint for an allowed verified account',()=>{
+test('auth returns endpoint for an allowed verified account with no UrlFetch (known kid)',()=>{
  const s=authCreate();
- const ok=s.post({action:'auth',credential:'dummy credential'});
+ const ok=s.post({action:'auth',credential:credential()});
  assert.equal(ok.ok,true);assert.equal(ok.endpoint,'https://example.invalid/wb/');
  assert.equal(ok.viewToken,'view-token');assert.equal(ok.boardFileId,'demo');
- assert.match(s.fetchCalls[0][0],/id_token=dummy%20credential$/);
+ assert.equal(s.fetchCalls.length,0);
 });
 test('auth falls back to a single owner email property',()=>{
- const s=authCreate(authInfo,200,{OWNER_EMAILS:'',OWNER_EMAIL:'owner@example.invalid'});
- assert.equal(s.post({action:'auth',credential:'x'}).ok,true);
+ const s=authCreate({OWNER_EMAILS:'',OWNER_EMAIL:'owner@gmail.com'});
+ assert.equal(s.post({action:'auth',credential:credential()}).ok,true);
+ assert.equal(s.fetchCalls.length,0);
 });
-test('auth rejects unconfigured, non-200, and mismatched tokens',()=>{
- assert.equal(create().post({action:'auth',credential:'x'}).error,'forbidden');
- assert.equal(authCreate(authInfo,200,{REALTIME_ENDPOINT:''}).post({action:'auth',credential:'x'}).error,'forbidden');
+test('auth rejects unconfigured and mismatched tokens',()=>{
+ assert.equal(create().post({action:'auth',credential:credential()}).error,'forbidden');
+ assert.equal(authCreate({REALTIME_ENDPOINT:''}).post({action:'auth',credential:credential()}).error,'forbidden');
  assert.equal(authCreate().post({action:'auth'}).error,'forbidden');
- assert.equal(authCreate(authInfo,401).post({action:'auth',credential:'x'}).error,'forbidden');
- for(const info of [{...authInfo,aud:'other'},{...authInfo,email:'stranger@example.invalid'},{...authInfo,email_verified:'false'}])
-  assert.equal(authCreate(info).post({action:'auth',credential:'x'}).error,'forbidden');
+ for(const claims of [{aud:'other'},{email:'stranger@example.invalid'},{email_verified:false},{iss:'other'}])
+  assert.equal(authCreate().post({action:'auth',credential:credential(claims)}).error,'forbidden');
+});
+test('auth fetches and caches the JWKS once for an unknown kid, then stays local',()=>{
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com',GOOGLE_JWKS_JSON:'not json'});
+ assert.equal(s.post({action:'auth',credential:credential()}).ok,true);
+ assert.equal(s.fetchCalls.length,1);
+ assert.equal(s.fetchCalls[0][0],'https://www.googleapis.com/oauth2/v3/certs');
+ assert.equal(s.store.GOOGLE_JWKS_JSON,seededJwks);
+ assert.equal(s.post({action:'auth',credential:credential()}).ok,true);
+ assert.equal(s.fetchCalls.length,1);
+ // CacheService alone also serves the key if the property is removed.
+ delete s.store.GOOGLE_JWKS_JSON;
+ assert.equal(s.post({action:'auth',credential:credential()}).ok,true);
+ assert.equal(s.fetchCalls.length,1);
+});
+test('auth uses the embedded JWKS snapshot before fetching (known embedded kid)',()=>{
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>{throw Error('UrlFetch must not be called');}});
+ // Signed by the fixture key, so verification fails, but the embedded
+ // snapshot supplies the key without any UrlFetch.
+ const cred=credential({},{kid:'943a3a5d7d919625a454e489b75c29adab57acba'});
+ assert.equal(s.post({action:'auth',credential:cred}).error,'forbidden');
+ assert.equal(s.fetchCalls.length,0);
+});
+test('auth fails closed for an unknown kid when the JWKS fetch fails or is invalid',()=>{
+ const unavailable=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com',GOOGLE_JWKS_JSON:'{"keys":{}}'},
+  {jwks:()=>({getResponseCode:()=>503})});
+ assert.equal(unavailable.post({action:'auth',credential:credential()}).error,'google auth unavailable');
+ const invalid=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>({getResponseCode:()=>200,getContentText:()=>'not json'})});
+ assert.equal(invalid.post({action:'auth',credential:credential()}).error,'google auth unavailable');
+ const empty=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>({getResponseCode:()=>200,getContentText:()=>'{"keys":[]}'})});
+ assert.equal(empty.post({action:'auth',credential:credential()}).error,'google auth unavailable');
 });
 test('auth fetch failures surface as an error response',()=>{
- const boom=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},
-  {fetch:()=>{throw Error('fetch down');}});
- assert.equal(boom.post({action:'auth',credential:'x'}).error,'fetch down');
- const plain=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},
-  {fetch:()=>{throw 'plain failure';}});
- assert.equal(plain.post({action:'auth',credential:'x'}).error,'plain failure');
+ const boom=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>{throw Error('fetch down');}});
+ assert.equal(boom.post({action:'auth',credential:credential()}).error,'fetch down');
+ const plain=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>{throw 'plain failure';}});
+ assert.equal(plain.post({action:'auth',credential:credential()}).error,'plain failure');
 });
 test('authorize exercises the external request scope',()=>{
  const s=create();
  s.context.authorize();
  assert.equal(s.fetchCalls.length,1);
- assert.match(s.fetchCalls[0][0],/^https:\/\/oauth2\.googleapis\.com\/tokeninfo\?id_token=/);
-});
-test('unconfigured and non-board storage are rejected',()=>{
+ assert.equal(s.fetchCalls[0][0],'https://www.googleapis.com/oauth2/v3/certs');
+});test('unconfigured and non-board storage are rejected',()=>{
  assert.equal(create({},{id:''}).get().ok,false);
  assert.equal(create({},{trashed:true}).get().ok,false);
  assert.equal(create({},{name:'other.json'}).get().ok,false);
@@ -251,7 +282,7 @@ test('owner can issue, rotate and revoke without changing other tokens or curren
  assert.equal(s.store.VIEW_TOKEN,view);assert.equal(s.store.BOARD_WRITE_KEY,key);assert.equal(s.reads(),0);
 });
 test('magic management rejects busy lock and preserves existing token',()=>{
- const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAIL:'owner@example.invalid'},{busy:true,fetch:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify(authInfo)})});
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com',GOOGLE_JWKS_JSON:seededJwks},{busy:true});
  const before=s.store.MAGIC_TOKEN;
  assert.equal(s.post({action:'magic_admin_revoke',credential:credential(),expectedToken:before}).error,'busy');
  assert.equal(s.store.MAGIC_TOKEN,before);
@@ -259,7 +290,7 @@ test('magic management rejects busy lock and preserves existing token',()=>{
 
 test('view and magic login only return the viewing session; retired admin proof is never accepted',()=>{
  const s=authCreate();
- const ok=s.post({action:'auth',credential:'owner'});
+ const ok=s.post({action:'auth',credential:credential()});
  assert.equal(ok.ok,true);assert.equal(ok.adminToken,undefined);
  const magic=s.post({action:'magic',token:'magic-token'.repeat(4)});
  assert.equal(magic.ok,true);assert.equal(magic.adminToken,undefined);
@@ -268,12 +299,14 @@ test('view and magic login only return the viewing session; retired admin proof 
 test('admin verification requires valid Google identity claims, an allowlisted email and an unexpired verified ID token',()=>{
  const s=authCreate(),action='magic_admin_status';
  const jwt=credential();
- for(const cred of [undefined,{},'x'.repeat(12001),'bad','a.b.c',credential({}, {alg:'not-rs256'}),credential({}, {kid:4}),credential({aud:'other'}),credential({email:'other@gmail.com'}),credential({iss:'other'}),credential({exp:null}),credential({exp:60}),credential({}, {kid:'unknown'}),jwt.slice(0,jwt.lastIndexOf('.')+1)+'AA']){
+ for(const cred of [undefined,{},'x'.repeat(12001),'bad','a.b.c',credential({}, {alg:'not-rs256'}),credential({}, {kid:4}),credential({aud:'other'}),credential({email:'other@gmail.com'}),credential({iss:'other'}),credential({exp:null}),credential({exp:60}),credential({nbf:Math.floor(Date.now()/1000)+3600}),credential({nbf:'soon'}),credential({iat:Math.floor(Date.now()/1000)+3600}),credential({iat:'now'}),credential({}, {kid:'unknown'}),jwt.slice(0,jwt.lastIndexOf('.')+1)+'AA']){
   assert.equal(s.post({action,credential:cred}).error,'forbidden');
  }
- assert.equal(authCreate(authInfo,200,{GOOGLE_CLIENT_ID:''}).post({action,credential:jwt}).error,'forbidden');
+ assert.equal(authCreate({GOOGLE_CLIENT_ID:''}).post({action,credential:jwt}).error,'forbidden');
  assert.equal(s.post({action,credential:jwt}).ok,true);
  assert.equal(s.post({action,credential:jwt}).ok,true);
+ const nowSeconds=Math.floor(Date.now()/1000);
+ assert.equal(s.post({action,credential:credential({nbf:nowSeconds-60,iat:nowSeconds-60})}).ok,true);
  assert.equal(s.fetchCalls.filter(([u])=>u.endsWith('/certs')).length,1);
  const otherKey=generateKeyPairSync('rsa',{modulusLength:2048}).publicKey.export({format:'jwk'});
  const mismatch=create({GOOGLE_CLIENT_ID:'client-id'},{jwks:()=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[{...jwk,...otherKey}]})})});
@@ -313,7 +346,7 @@ test('retired GAS key page returns only not found; the owner management POST API
  for(const loginRequired of ['true','false']){
   // Synthetic fixture only; a retired URL exposes no board, HTML or token
   // even if anonymous board GET is deliberately enabled for this fixture.
-  const s=authCreate(authInfo,200,{REQUIRE_LOGIN:loginRequired}),before={...s.store};
+  const s=authCreate({REQUIRE_LOGIN:loginRequired}),before={...s.store};
   const page=s.getRaw({parameter:{page:'magic'}});
   assert.deepEqual(page,{ok:false,error:'not found'});
   assert.deepEqual(s.store,before);assert.equal(s.reads(),0);
