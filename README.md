@@ -36,6 +36,8 @@ are deployed, and do not delete the spreadsheet.
 
 鍵画面は表示・投稿と同じ Pages の `/whiteboard/magic/` から配信します。画面内の管理操作は従来どおり GAS の認証済み `magic_admin_status`、`magic_admin_issue`、`magic_admin_rotate`、`magic_admin_revoke` API を使います。旧 GAS の `doGet?page=magic` は廃止済みで、JSON の `not found` を返します。
 
+Google ID トークンは Google の公開鍵でローカル検証します（RS256、`tokeninfo` は呼びません。旧クライアント向けの `auth` も同じ検証です）。鍵はスクリプトプロパティ `GOOGLE_JWKS_JSON`、埋め込み公開鍵スナップショット（2026-12-28）、CacheService の順に探し、未知の `kid`（鍵ローテーション）のときだけ JWKS を1回取得して `GOOGLE_JWKS_JSON` へ保存します。取得に失敗したら認証は失敗側に倒れるため、既知の鍵では UrlFetch 上限枯渇中でもログインできます。`GOOGLE_JWKS_JSON` はアプリが管理するので、手動の投入は不要です。`authorize()` は `appsscript.json` の `script.external_request` 権限を付与するためにエディタから手動実行する関数で、資格情報を送らずに Google の公開 JWKS を取得します。
+
 新しい設定・登録や OAuth 同意は不要です。セッションのハッシュと期限・権限をアプリ内部で保存し、期限切れの記録は次のログインやログアウトで整理します。Google の ID トークンやセッションの生値は保存・記録しません。共有リンクと既存の配信用資格情報は従来どおりです。
 
 旧 GAS 鍵画面の削除は、同一 origin の鍵画面を提供する Pages のデプロイ確認後に行います。以前の Pages 用に有効な Google ID トークンを直接確認する従来APIは引き続き利用できますが、旧独自管理者トークンは受け付けません。
