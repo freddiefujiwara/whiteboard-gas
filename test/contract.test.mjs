@@ -15,20 +15,20 @@ function credential(claims={},headers={}){
 }
 const fixture=JSON.parse(readFileSync('board.json','utf8'));
 function create(extra={},opts={}){
- let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true,now=null;
+ let reads=0,rev=1000,raw=opts.raw??JSON.stringify(fixture),enabled=true,now=null,lockReleases=0;
  const store={BOARD_WRITE_KEY:'test-key'.repeat(5),MAGIC_TOKEN:'magic-token'.repeat(4),REALTIME_ENDPOINT:'https://example.invalid/wb/',VIEW_TOKEN:'view-token',...extra};
- const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],setProperties:o=>Object.assign(store,o),deleteProperty:k=>{delete store[k];}};
+ const p={getProperty:k=>k==='SYNTHETIC_DEMO_ENABLED'?String(enabled):k==='BOARD_JSON_FILE_ID'?('id' in opts?opts.id:'demo'):store[k],getProperties:()=>({...store}),setProperties:o=>{if(opts.countWriteThrows&&Object.keys(o).some(k=>k.startsWith('urlfetch_count_')))throw Error('count write failed');Object.assign(store,o);},deleteProperty:k=>{delete store[k];}};
  const f={getName:()=>opts.name??'board.json',isTrashed:()=>!!opts.trashed,getLastUpdated:()=>new Date(rev),getBlob:()=>({getDataAsString:()=>{reads++;return raw;}}),setContent:s=>{raw=s;rev++;}};
  const cacheStore={};const cacheMock={get:k=>cacheStore[k],put:(k,v)=>{if(opts.cachePutThrows)throw Error('put failed');cacheStore[k]=v;}};
  const fetchCalls=[];
  const urlFetch={fetch:(url,options)=>{fetchCalls.push([url,options]);if(url==='https://www.googleapis.com/oauth2/v3/certs')return opts.jwks?.()??{getResponseCode:()=>200,getContentText:()=>JSON.stringify({keys:[jwk]})};if(opts.fetch)return opts.fetch(url,options);return {getResponseCode:()=>200,getContentText:()=>'{}'};}};
- const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>({tryLock:()=>!opts.busy,hasLock:()=>!opts.busy,releaseLock:()=>{}})},UrlFetchApp:urlFetch};
+ const context={Utilities:{getUuid:randomUUID,computeDigest:(_algo,value)=>Array.from(createHash('sha256').update(value).digest()),DigestAlgorithm:{SHA_256:'SHA_256'}},ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>p},Session:{getEffectiveUser:()=>({getEmail:()=>opts.sessionEmail?opts.sessionEmail():adminEmail})},DriveApp:{getFileById:()=>f,getRootFolder:()=>opts.root===undefined?{getOwner:()=>({getEmail:()=>adminEmail})}:opts.root},LockService:{getScriptLock:()=>{if(opts.lockThrows)throw Error('no lock');return {tryLock:()=>!opts.busy,hasLock:()=>!!opts.lockHeld,releaseLock:()=>{lockReleases++;}};}},UrlFetchApp:urlFetch};
  if(!opts.noCache)context.CacheService={getScriptCache:()=>{if(opts.cacheThrows)throw Error('no cache');return cacheMock;}};
  context.Date=class extends Date{static now(){return now??Date.now();}};
  const c=vm.createContext(context);
  new vm.Script(jwtLibrary,{filename:'JwtLibrary.js'}).runInContext(c);
  new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
- return {context:c,store,fetchCalls,setNow:value=>{now=value;},get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
+ return {context:c,store,fetchCalls,setNow:value=>{now=value;},get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,lockReleases:()=>lockReleases,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
 }
 test('only dedicated synthetic data is returned; unchanged version skips Drive file body',()=>{
  const s=create(),first=s.get();assert.equal(first.board.objects.length,5);assert.match(first.board.objects.at(-1).src,/^data:image\/png/);assert.equal(s.reads(),1);
@@ -414,4 +414,69 @@ test('revocation is idempotent, owner operations honor the session, and store ca
  assert.equal(s.post(login(credential())).ok,true);assert.equal(JSON.parse(s.store[stateKey]).length,1);
  const busy=create({GOOGLE_CLIENT_ID:"client-id",OWNER_EMAILS:"owner@gmail.com"},{busy:true});
  assert.equal(busy.post(login(credential())).error,'busy');assert.equal(busy.post(signOut('a'.repeat(64))).error,'busy');
+});
+
+test('urlfetch meter records each fetch immediately per Pacific day and prunes old counts',()=>{
+ const s=create({urlfetch_count_2026_12_28:'41','urlfetch_count_2026-12-28':'41','urlfetch_count_2026-12-01':'7','urlfetch_count_2026-12-20':'3'});
+ s.context.Utilities.formatDate=()=>'2026-12-28';
+ s.context.authorize();
+ assert.equal(s.store['urlfetch_count_2026-12-28'],'42');
+ assert.equal(s.store['urlfetch_count_2026-12-01'],undefined);
+ assert.equal(s.store['urlfetch_count_2026-12-20'],'3');
+ assert.equal(s.lockReleases(),1);
+ // A non-numeric stored count restarts from zero.
+ s.store['urlfetch_count_2026-12-28']='not-a-number';
+ s.context.authorize();
+ assert.equal(s.store['urlfetch_count_2026-12-28'],'1');
+});
+test('urlfetch meter falls back to the UTC date when Pacific formatting is invalid or unavailable',()=>{
+ const invalid=create();
+ invalid.context.Utilities.formatDate=()=>'not-a-date';
+ invalid.context.authorize();
+ assert.equal(invalid.store['urlfetch_count_'+new Date().toISOString().slice(0,10)],'1');
+ const unavailable=create();
+ unavailable.context.authorize();
+ assert.equal(unavailable.store['urlfetch_count_'+new Date().toISOString().slice(0,10)],'1');
+});
+test('urlfetch meter never breaks the caller: busy lock, held lock, lock and write failures',()=>{
+ const busy=create({},{busy:true});
+ busy.context.authorize();
+ assert.equal(busy.fetchCalls.length,1);
+ assert.equal(Object.keys(busy.store).some(k=>k.startsWith('urlfetch_count_')),false);
+ const held=create({},{lockHeld:true});
+ held.context.authorize();
+ assert.equal(held.fetchCalls.length,1);
+ assert.equal(Object.values(held.store).includes('1'),true);
+ assert.equal(held.lockReleases(),0);
+ const noLock=create({},{lockThrows:true});
+ noLock.context.authorize();
+ assert.equal(noLock.fetchCalls.length,1);
+ const writeFails=create({},{countWriteThrows:true});
+ writeFails.context.authorize();
+ assert.equal(writeFails.fetchCalls.length,1);
+ assert.equal(Object.keys(writeFails.store).some(k=>k.startsWith('urlfetch_count_')),false);
+});
+test('unknown-kid JWKS fetch is metered even when it fails',()=>{
+ const s=create({GOOGLE_CLIENT_ID:'client-id',OWNER_EMAILS:'owner@gmail.com'},
+  {jwks:()=>({getResponseCode:()=>503})});
+ s.context.Utilities.formatDate=()=>'2026-12-28';
+ assert.equal(s.post({action:'auth',credential:credential()}).error,'google auth unavailable');
+ assert.equal(s.store['urlfetch_count_2026-12-28'],'1');
+});
+test('urlfetch_stats requires the dedicated token and returns only count keys',()=>{
+ const counts={'urlfetch_count_2026-12-27':'5','urlfetch_count_2026-12-28':'broken'};
+ const unset=create(counts);
+ assert.equal(unset.post({action:'urlfetch_stats',token:'anything'}).error,'forbidden');
+ assert.equal(unset.getRaw({parameter:{action:'urlfetch_stats',token:'anything'}}).error,'forbidden');
+ const empty=create({...counts,URLFETCH_STATS_TOKEN:''});
+ assert.equal(empty.post({action:'urlfetch_stats',token:''}).error,'forbidden');
+ const s=create({...counts,URLFETCH_STATS_TOKEN:'stats-token'});
+ assert.equal(s.post({action:'urlfetch_stats',token:'wrong-token'}).error,'forbidden');
+ assert.equal(s.post({action:'urlfetch_stats',token:'short'}).error,'forbidden');
+ assert.equal(s.post({action:'urlfetch_stats',token:123}).error,'forbidden');
+ assert.deepEqual(s.post({action:'urlfetch_stats',token:'stats-token'}),
+  {ok:true,counts:{'2026-12-27':5,'2026-12-28':0}});
+ assert.deepEqual(s.getRaw({parameter:{action:'urlfetch_stats',token:'stats-token'}}),
+  {ok:true,counts:{'2026-12-27':5,'2026-12-28':0}});
+ assert.equal(s.getRaw({parameter:{action:'urlfetch_stats',token:'wrong-token'}}).error,'forbidden');
 });

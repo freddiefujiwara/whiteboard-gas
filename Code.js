@@ -92,6 +92,62 @@ const EMBEDDED_GOOGLE_JWKS_ = {
 function jwksKeys_(raw){
  try{const keys=(typeof raw==='string'?JSON.parse(raw):raw)?.keys;return Array.isArray(keys)?keys:[];}catch(_){return[];}
 }
+// UrlFetch consumption meter (2026-12-28): this GAS fetches only for
+// an unknown JWKS kid and the manual authorize(), so each fetch is
+// recorded immediately (flush minimum 1, like ai-gas #64) instead of
+// batching. Counts live in Script Properties under
+// urlfetch_count_YYYY-MM-DD per Pacific Time day (the quota reset),
+// keeping the most recent 14 days. Metering never breaks the caller
+// and uses no UrlFetch itself. Read counts back with
+// action=urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN
+// script property; while it is unset the readout fails closed.
+function urlFetchPacificDate_(){
+ try{
+  const formatted=Utilities.formatDate(new Date(),'America/Los_Angeles','yyyy-MM-dd');
+  if(/^\d{4}-\d{2}-\d{2}$/.test(formatted))return formatted;
+ }catch(_){/* fall through to UTC */}
+ return new Date().toISOString().slice(0,10);
+}
+function recordUrlFetch_(p){
+ let acquired=false;
+ try{
+  const lock=LockService.getScriptLock();
+  if(!lock.hasLock()){
+   if(!lock.tryLock(500))return;
+   acquired=true;
+  }
+  try{
+   const today=urlFetchPacificDate_(),key='urlfetch_count_'+today;
+   const current=parseInt(p.getProperty(key),10);
+   p.setProperties({[key]:String((Number.isFinite(current)?current:0)+1)});
+   const cutoff='urlfetch_count_'+new Date(Date.parse(today+'T00:00:00Z')-13*86400000).toISOString().slice(0,10);
+   for(const k of Object.keys(p.getProperties()))
+    if(/^urlfetch_count_\d{4}-\d{2}-\d{2}$/.test(k)&&k<cutoff)p.deleteProperty(k);
+  }finally{if(acquired)lock.releaseLock();}
+ }catch(_){/* metering must never break the caller */}
+}
+function meteredFetch_(p,url,options){
+ recordUrlFetch_(p);
+ return UrlFetchApp.fetch(url,options);
+}
+function urlFetchStats_(p){
+ const all=p.getProperties(),counts={};
+ for(const k of Object.keys(all).sort()){
+  const match=/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+  if(match){
+   const value=parseInt(all[k],10);
+   counts[match[1]]=Number.isFinite(value)?value:0;
+  }
+ }
+ return {ok:true,counts};
+}
+function urlFetchStatsTokenMatches_(p,provided){
+ const expected=p.getProperty('URLFETCH_STATS_TOKEN');
+ if(typeof provided!=='string'||typeof expected!=='string'||!expected||provided.length!==expected.length)return false;
+ let diff=0;
+ for(let i=0;i<provided.length;i++)diff|=provided.charCodeAt(i)^expected.charCodeAt(i);
+ return diff===0;
+}
 // Key lookup order: GOOGLE_JWKS_JSON script property, embedded
 // snapshot, CacheService, and only then one UrlFetch for an unknown
 // kid (key rotation), whose fresh JWKS is cached back to the
@@ -105,7 +161,7 @@ function googleKeys_(p,kid){
  const cache=cache_(),id='google:openid:certs';
  const cached=jwksKeys_(cache?.get(id));
  if(cached.some(key=>key.kid===kid))return cached;
- const res=UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true});
+ const res=meteredFetch_(p,GOOGLE_KEYS,{muteHttpExceptions:true});
  if(res.getResponseCode()!==200)throw Error('google auth unavailable');
  const text=res.getContentText(),keys=jwksKeys_(text);
  if(!keys.length)throw Error('google auth unavailable');
@@ -238,6 +294,7 @@ function doGet(e) {
   const {p,id}=config_();
   // The retired management page must not fall through to the board GET.
   if(e?.parameter?.page==='magic')return json_({ok:false,error:'not found'});
+  if(e?.parameter?.action==='urlfetch_stats')return urlFetchStatsTokenMatches_(p,e.parameter.token)?json_(urlFetchStats_(p)):json_({ok:false,error:'forbidden'});
   if(p.getProperty('REQUIRE_LOGIN')==='true')return json_({ok:false,error:'login required'});
   return legacyCutoverRead_(p,{action:'read_view',after:e?.parameter?.after},()=>{
    const cur=loadBoard_(p,id);
@@ -253,6 +310,7 @@ function doPost(e) {
   const body=JSON.parse(raw);
   if(['journal_production_challenge','journal_production_admission'].includes(body?.action))return unifiedProductionAdmission_(p,body);
   if(typeof body?.action==='string'&&body.action.startsWith('journal_'))return unifiedJournal_(p,body);
+  if(body?.action==='urlfetch_stats')return urlFetchStatsTokenMatches_(p,body.token)?json_(urlFetchStats_(p)):json_({ok:false,error:'forbidden'});
   if(body?.action==='transport_mode')return transportMode_(p,body);
   if(body?.action==='magic')return magic_(p,id,body);
   if(body?.action==='logout_session')return logout_(p,body.sessionToken);
@@ -280,7 +338,7 @@ function doPost(e) {
 // script.external_request scope declared in appsscript.json.
 // Fetching Google's public JWKS exercises UrlFetch without sending
 // any credential; it is not part of sign-in verification.
-function authorize(){UrlFetchApp.fetch(GOOGLE_KEYS,{muteHttpExceptions:true});}
+function authorize(){meteredFetch_(PropertiesService.getScriptProperties(),GOOGLE_KEYS,{muteHttpExceptions:true});}
 
 
 // History is independent of the live board. Only authenticated viewers can
