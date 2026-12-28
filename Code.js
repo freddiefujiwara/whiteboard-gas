@@ -14,6 +14,8 @@ function storage_(id) {
 }
 function version_(f) {return String(f.getLastUpdated().getTime());}
 function validate_(s) {
+ // V2 uses the exact common canonical validator; v1 bytes are unchanged.
+ if(s?.schema===2)return WhiteboardBoardJsonV2.validateBoard(s);
  if(!s||s.demo!==true||s.schema!==1||!Array.isArray(s.objects)||s.objects.length>50)throw Error('invalid board');
  const orientation=s.orientation;
  if(orientation!==undefined&&orientation!=='landscape'&&orientation!=='portrait')throw Error('invalid orientation');

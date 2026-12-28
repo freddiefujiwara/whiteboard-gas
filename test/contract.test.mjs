@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto';
 const src=readFileSync('Code.js','utf8');
 const jwtLibrary=readFileSync('JwtLibrary.js','utf8');
+const boardV2Library=readFileSync('BoardJsonV2.js','utf8');
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
 const jwk={...publicKey.export({format:'jwk'}),kid:'fixture-key',alg:'RS256',use:'sig'};
 const adminEmail='owner@gmail.com';
@@ -27,6 +28,7 @@ function create(extra={},opts={}){
  context.Date=class extends Date{static now(){return now??Date.now();}};
  const c=vm.createContext(context);
  new vm.Script(jwtLibrary,{filename:'JwtLibrary.js'}).runInContext(c);
+ new vm.Script(boardV2Library,{filename:'BoardJsonV2.js'}).runInContext(c);
  new vm.Script(src,{filename:process.cwd()+'/Code.js'}).runInContext(c);
  return {context:c,store,fetchCalls,setNow:value=>{now=value;},get:after=>c.doGet({parameter:{after}}),getRaw:e=>c.doGet(e),post:body=>c.doPost({postData:{contents:JSON.stringify(body)}}),postRaw:e=>c.doPost(e),reads:()=>reads,lockReleases:()=>lockReleases,off:()=>{enabled=false;},clearCache:()=>{for(const k of Object.keys(cacheStore))delete cacheStore[k];}};
 }
@@ -176,7 +178,7 @@ test('authorize exercises the external request scope',()=>{
 });
 test('invalid boards and objects are rejected',()=>{
  const obj={id:'a',type:'rect',x:0,y:0,w:10,h:10};
- for(const board of [null,{schema:2,demo:true,objects:[]},{schema:1,demo:true,objects:'x'},
+ for(const board of [null,{schema:3,demo:true,objects:[]},{schema:1,demo:true,objects:'x'},
   {schema:1,demo:true,objects:Array(51).fill(obj)},
   {schema:1,demo:true,objects:[null]},
   {schema:1,demo:true,objects:[{...obj,id:'bad id!'}]},
@@ -479,4 +481,18 @@ test('urlfetch_stats requires the dedicated token and returns only count keys',(
  assert.deepEqual(s.getRaw({parameter:{action:'urlfetch_stats',token:'stats-token'}}),
   {ok:true,counts:{'2026-12-27':5,'2026-12-28':0}});
  assert.equal(s.getRaw({parameter:{action:'urlfetch_stats',token:'wrong-token'}}).error,'forbidden');
+});
+
+test('v2 read-only compatibility path returns actual Faceboard board, gated by viewer auth',()=>{
+ const raw=readFileSync('test/fixtures/faceboard-idle-v2.json','utf8');
+ const token='viewer-token'.repeat(4),s=create({REQUIRE_LOGIN:'true',VIEW_TOKEN:token},{raw});
+ assert.equal(s.get().error,'login required');
+ assert.equal(s.post({action:'read_view',token:'wrong'}).error,'forbidden');
+ const first=s.post({action:'read_view',token});
+ assert.equal(first.ok,true);assert.equal(first.board.schema,2);
+ assert.equal(createHash('sha256').update(JSON.stringify(first.board)).digest('hex'),'aeeb05072d863f6663a522b940a871b7a87045a3d24e8e61fdde631933ccacdc');
+ assert.equal(s.post({action:'write_view',token,board:JSON.parse(raw)}).error,'legacy writer fenced');
+ assert.deepEqual(s.post({action:'read_view',token,after:first.rev}),{ok:true,rev:first.rev,unchanged:true});
+ const malformed=JSON.parse(raw);malformed.objects[3].animation={durationMs:0,keyframes:[]};
+ assert.equal(create({},{raw:JSON.stringify(malformed)}).get().ok,false);
 });

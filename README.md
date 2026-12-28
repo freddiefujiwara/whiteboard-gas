@@ -469,3 +469,25 @@ code or CI. The operator must separately verify and disable all previously
 deployed old write endpoints, actual backups, complete snapshots, and exact
 local/GAS initial checkpoint before activating. Local tests use only the
 VM and synthetic identities, not actual Apps Script deployment.
+
+### Board JSON schema 2 compatibility
+
+The GAS validator retains the original schema 1 implementation and JSON
+property order so historical content IDs remain byte-identical. Schema 2
+uses the canonical `board-json@1.0.1` validator, pinned as a build-time
+development dependency and bundled by esbuild into `BoardJsonV2.js`. Apps
+Script needs no npm runtime or network access for validation. The generated
+file is included in the clasp upload allowlist and verified by `npm test`.
+
+The schema 2 validator supports the same ellipse, polygon, animation and
+embedded-image validation/canonicalization as the distribution server.
+Authentication, transport mode, storage limits, stable history IDs, CAS,
+witness checks and legacy writer fencing are unchanged. The actual initial
+Faceboard idle fixture from Faceboard commit
+`11b3f64093b703bec6df4a1b805517ca8feabf75` is covered by the tests; its
+canonical content SHA-256 is
+`aeeb05072d863f6663a522b940a871b7a87045a3d24e8e61fdde631933ccacdc`.
+
+The dedicated development branch `dot/whiteboard-v2-schema` runs CI but
+skips the staging deployment job; other branch and main deployment conditions
+are unchanged. Deployment requires a separate operator decision.
