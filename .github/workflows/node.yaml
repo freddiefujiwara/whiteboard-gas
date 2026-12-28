@@ -67,7 +67,7 @@ jobs:
 
   deploy-staging:
     needs: test
-    if: ${{ github.event_name != 'pull_request' && github.ref != 'refs/heads/main' }}
+    if: ${{ github.event_name != 'pull_request' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dot/whiteboard-v2-schema' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

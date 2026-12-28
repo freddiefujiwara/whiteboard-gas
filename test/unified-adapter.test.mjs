@@ -11,7 +11,7 @@ const ownerId='00000000-0000-4000-8000-000000000001',otherOwner='00000000-0000-4
 const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
 const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
-const sources=['Code.js','UnifiedJournal.js','UnifiedAdapter.js'].map(name=>({name,source:readFileSync(new URL('../'+name,import.meta.url),'utf8')}));
+const sources=['BoardJsonV2.js','Code.js','UnifiedJournal.js','UnifiedAdapter.js'].map(name=>({name,source:readFileSync(new URL('../'+name,import.meta.url),'utf8')}));
 function fixture(options={}){
  const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,BOARD_WRITE_KEY:'old-write-key'.repeat(3),MAGIC_TOKEN:'old-magic-key'.repeat(3),
   UNIFIED_JOURNAL_ENABLED:'true',UNIFIED_JOURNAL_ENV:'staging',UNIFIED_JOURNAL_STAGING_SCRIPT_ID:stage,UNIFIED_JOURNAL_GENERATION:generation,
@@ -755,4 +755,27 @@ test('all retired board mutation shapes reject before touching lock, files or pr
   }
   assert.deepEqual(f.values,before);assert.deepEqual(f.calls,beforeCalls);assert.equal(f.files.size,0);
  }
+});
+
+test('v2 pending/project/read round trip keeps cross-repository canonical digest, v1 record and security gates',()=>{
+ const idle=JSON.parse(readFileSync(new URL('./fixtures/faceboard-idle-v2.json',import.meta.url),'utf8'));
+ const f=fixture(),v1=f.record(1,1),initial=ok(f.init([v1]));
+ const op={...f.publish(initial.confirmed,2,'ignored'),board:idle};
+ err(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token:'wrong'}),'unified forbidden');
+ const queued=ok(f.post('journal_pending_accept',{op,expectedRevision:initial.revision},{token}));
+ assert.equal(queued.pending,true);assert.equal(queued.confirmed.state.records.length,1);
+ assert.deepEqual(ok(f.post('journal_read')).pending,[op]);
+ const {r,response}=f.project(initial.confirmed,op),committed=ok(response);
+ assert.deepEqual(committed.confirmed.state.records[0],v1);
+ const record=committed.confirmed.state.records.at(-1);
+ assert.equal(record.board.schema,2);assert.equal(record.board.objects.length,15);
+ assert.equal(record.contentId,'aeeb05072d863f6663a522b940a871b7a87045a3d24e8e61fdde631933ccacdc');
+ assert.equal(hash(record.board),record.contentId);
+ assert.equal(ok(f.post('journal_read')).confirmed.digest,committed.confirmed.digest);
+ assert.equal(ok(f.post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest})).duplicate,true);
+ const prior=f.values[pointer],invalid=structuredClone(idle);
+ invalid.objects[3].animation={durationMs:0,keyframes:[]};
+ const bad={...f.publish(committed.confirmed,3,'ignored'),board:invalid};
+ assert.equal(f.post('journal_pending_accept',{op:bad,expectedRevision:committed.revision},{token}).ok,false);
+ assert.equal(f.values[pointer],prior);
 });
